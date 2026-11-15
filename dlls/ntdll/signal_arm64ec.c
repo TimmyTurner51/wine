@@ -1226,25 +1226,47 @@ static ULONG sync_hotpatched_thunks( void *module, ULONG *found )
         for (; p + 14 <= end; p++)
         {
             struct ios_sync_pe_write_params params;
+            UINT off;
 
             if (p[0] != 0x48 || p[1] != 0x8d || p[2] != 0xa4 || p[3] != 0x24) continue;
             if (p[4] || p[5] || p[6] || p[7]) continue;
             if (p[8] != 0xff || p[9] != 0x25) continue;
 
             hits++;
-            params.address = (void *)(p + 10);
-            params.size = sizeof(ULONG);
-            params.synced = 0;
-            if (__wine_unixlib_handle)
+            /* ml1235: sync the halfword at +8 too, not just the rel32.
+             *
+             * The scan above tests p[0..9] in the PE copy, then used to write
+             * only p+10..p+13 -- so the pool copy's `ff 25` at +8 was never
+             * written or checked. ExitToX64 decodes the shape from the POOL copy
+             * (`ldrh w16,[x9,#8]; cmp w16,#0x25ff`) and bails to ios_ffs_check
+             * when it does not match, which is the route the 09:14 run took
+             * (tag 0x42) for a thunk whose PE bytes are textbook-correct. Bytes
+             * 0..7 were confirmed in the pool by the crash probe's 8-byte read;
+             * +8 is the first byte past it.
+             *
+             * Two 4-byte writes, not one 14-byte write: unixcall_ios_sync_pe_write
+             * in the layer linked into the running app only accepts 4- and
+             * 8-byte raw writes, and refuses anything else with
+             * STATUS_INVALID_PARAMETER -- a 14-byte request reported
+             * "792 found, 0 synced" and repaired nothing. Together these two
+             * writes cover +8..+13, which is every byte the header check plus
+             * the jmp need, and each is memcmp-verified by the unix side. */
+            for (off = 8; off <= 10; off += 2)
             {
-                /* size 4 takes unixcall_ios_sync_pe_write's byte-copy branch
-                 * (ios_jit_sync_write), not the pointer branch: a rel32 is an
-                 * integer displacement, and translating it as a VA would be
-                 * the same class of mistake as the 0xcc boundness test. */
-                WINE_UNIX_CALL( unix_ios_sync_pe_write, &params );
-                if (params.synced) synced++;
+                params.address = (void *)(p + off);
+                params.size = sizeof(ULONG);
+                params.synced = 0;
+                if (__wine_unixlib_handle)
+                {
+                    /* size 4 takes unixcall_ios_sync_pe_write's byte-copy branch
+                     * (ios_jit_sync_write), not the pointer branch: a thunk is raw
+                     * instruction bytes, and translating any part of it as a VA
+                     * would be the same class of mistake as the 0xcc test. */
+                    WINE_UNIX_CALL( unix_ios_sync_pe_write, &params );
+                    if (params.synced) synced++;
+                }
             }
-            p += 13;  /* past this thunk's rel32 */
+            p += 13;  /* past this thunk's rel32 (the loop's ++p lands on +14) */
         }
     }
     *found += hits;

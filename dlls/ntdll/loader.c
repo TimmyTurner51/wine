@@ -5809,7 +5809,7 @@ void loader_init( CONTEXT *context, void **entry )
         ERR( "loader_init: [iOS] early locale_init done (casemap wired before arm64ec module)\n" );
         /* The suffix identifies THIS ntdll: the deployed PE can be shadowed by
          * the app bundle's copy, and a bare line cannot tell them apart. */
-        ERR( "loader_init: calling load_arm64ec_module [ntdll ml1229 iat-sync v5]\n" );
+        ERR( "loader_init: calling load_arm64ec_module [ntdll ml1236 thunk+8 sync]\n" );
         load_arm64ec_module();
         ERR( "loader_init: load_arm64ec_module returned, calling update_load_config\n" );
         update_load_config( wm->ldr.DllBase );
