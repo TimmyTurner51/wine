@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <string.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -135,6 +136,23 @@ struct ec_thread_state
 {
     struct ec_stack_window win;
     int root_used;          /* ml633: terminal root frame accepted once per walk */
+    /* iOS-Madeira ml1256: software x64 debug registers.
+     *
+     * context_arm_to_x64() memsets the x64 CONTEXT, so Dr0-Dr7 are always 0
+     * in every GetThreadContext and every exception the guest VEH sees.
+     * ARM64 unix Set/GetContext FIXMEs CONTEXT_DEBUG_REGISTERS, and
+     * ctx_flags_x64_to_arm() drops the AMD64 debug bit, so a SetThreadContext
+     * of Dr7 never lands anywhere.
+     *
+     * Forza Horizon 6's only vectored handler (forzahorizon6.exe+0x53CD858)
+     * matches STATUS_SINGLE_STEP / STATUS_BREAKPOINT, copies Dr0-Dr3 out of
+     * the exception CONTEXT, and for a #UD only continues if Dr7 is set.
+     * With Dr7 stuck at 0 it always CONTINUE_SEARCHes and the enciphered
+     * prologue at RVA 0x537099C stays EA. Store them here (the same
+     * per-thread blob as the unwind window) and put them back after every
+     * ARM->x64 conversion. */
+    DWORD64 dr0, dr1, dr2, dr3, dr6, dr7;
+    ULONG   dr_valid;
 };
 static struct ec_thread_state ec_state_fallback;
 static inline struct ec_thread_state *ec_state( void )
@@ -148,6 +166,54 @@ static inline struct ec_thread_state *ec_state( void )
 }
 #define ec_win          (ec_state()->win)
 #define ml633_root_used (ec_state()->root_used)
+
+static int x64_debug_is_self( HANDLE handle )
+{
+    return handle == NtCurrentThread() || handle == (HANDLE)(LONG_PTR)-2;
+}
+
+static void x64_debug_save( const ARM64EC_NT_CONTEXT *ec )
+{
+    struct ec_thread_state *s;
+    static LONG n;
+
+    if (!ec || !(ec->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS)) return;
+    /* The 14:38 run: 24 SETs, every one all-zero. Those were NtContinue of a
+     * context we ourselves had tagged CONTEXT_AMD64_DEBUG_REGISTERS after
+     * filling zeros. They drowned any real guest write and set dr_valid with
+     * nothing in it. Only store a context that actually names a breakpoint. */
+    if (!ec->AMD64_Dr0 && !ec->AMD64_Dr1 && !ec->AMD64_Dr2 && !ec->AMD64_Dr3 &&
+        !ec->AMD64_Dr7)
+        return;
+    s = ec_state();
+    s->dr0 = ec->AMD64_Dr0;
+    s->dr1 = ec->AMD64_Dr1;
+    s->dr2 = ec->AMD64_Dr2;
+    s->dr3 = ec->AMD64_Dr3;
+    s->dr6 = ec->AMD64_Dr6;
+    s->dr7 = ec->AMD64_Dr7;
+    s->dr_valid = 1;
+    if (InterlockedIncrement( &n ) <= 24)
+        ERR( "[x64-dr] ml1256 SET dr0=%p dr1=%p dr2=%p dr3=%p dr6=%p dr7=%p\n",
+             (void *)(ULONG_PTR)s->dr0, (void *)(ULONG_PTR)s->dr1,
+             (void *)(ULONG_PTR)s->dr2, (void *)(ULONG_PTR)s->dr3,
+             (void *)(ULONG_PTR)s->dr6, (void *)(ULONG_PTR)s->dr7 );
+}
+
+static void x64_debug_load( ARM64EC_NT_CONTEXT *ec )
+{
+    struct ec_thread_state *s;
+
+    if (!ec) return;
+    s = ec_state();
+    ec->AMD64_Dr0 = s->dr0;
+    ec->AMD64_Dr1 = s->dr1;
+    ec->AMD64_Dr2 = s->dr2;
+    ec->AMD64_Dr3 = s->dr3;
+    ec->AMD64_Dr6 = s->dr6;
+    ec->AMD64_Dr7 = s->dr7;
+    ec->ContextFlags |= CONTEXT_AMD64_DEBUG_REGISTERS;
+}
 
 static void ec_stack_window_begin( ULONG_PTR rsp )
 {
@@ -585,6 +651,9 @@ void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64EC_METAD
 }
 
 static void arm64x_check_call(void);
+static void apply_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+                                   const IMAGE_ARM64EC_METADATA *metadata,
+                                   BOOL do_protect );
 
 /*******************************************************************
  *         arm64ec_process_init
@@ -651,14 +720,17 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
      * hybrid pointer slots currently hold 0. Without this re-patch,
      * kernel32's exit thunks would `blr x16` with x16=0 → branch to NULL.
      *
-     * Walk loaded modules and re-patch their hybrid metadata. SKIP ntdll
-     * itself: re-running arm64ec_update_hybrid_metadata on ntdll's .data
-     * triggers the iOS NtProtect IAT-sync path (in our virtual_ios.c) which
-     * over-aggressively rewrites one pointer in ntdll's .data to a JIT-pool
-     * address, breaking ntdll's own internals immediately after. ntdll's
-     * slots happen to already be functional (the EC dispatcher slots that
-     * matter for ntdll are written elsewhere during ntdll's special
-     * loader-init path, not via arm64ec_update_hybrid_metadata). */
+     * Walk loaded modules and re-patch their hybrid metadata. ntdll used to
+     * be skipped: NtProtect of its .data runs the iOS IAT-sync and rewrote
+     * an unrelated pointer to a JIT-pool address, which broke ntdll. That
+     * skip left the child's private ntdll copy with on-disk zeros in the
+     * CHPE dispatch_call slot (rva 0xd2ea0 on this build). FH6 14:59 then
+     * issued a raw `syscall`; ntdll+0x61ca8 did
+     *   ldr x11,[ntdll+0xd2ea0]; blr check_call
+     * with x11=0, and arm64x_check_call faulted at `ldr x16,[x11]`. Fill
+     * ntdll's slots without NtProtect: .data is already writable, and
+     * update_hybrid_pointer still syncs each eight-byte store into the
+     * pool copy. */
     {
         LIST_ENTRY *list = &RtlGetCurrentPeb()->LdrData->InLoadOrderModuleList;
         LIST_ENTRY *entry;
@@ -673,12 +745,14 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
             const IMAGE_ARM64EC_METADATA *mod_metadata =
                 arm64ec_get_module_metadata( mod_entry->DllBase );
             if (!mod_metadata) continue;
-            /* Skip ntdll — re-patch breaks it via iOS NtProtect-sync side
-             * effects, and ntdll doesn't need it anyway. Match by base name. */
+            /* ntdll: fill CHPE slots without NtProtect (see comment above). */
             if (mod_entry->BaseDllName.Buffer &&
                 !wcscmp( mod_entry->BaseDllName.Buffer, L"ntdll.dll" ))
             {
-                ERR( "arm64ec_process_init_dispatchers: SKIP ntdll re-patch\n" );
+                ERR( "arm64ec_process_init_dispatchers: ntdll re-patch (no NtProtect)\n" );
+                apply_hybrid_metadata( mod_entry->DllBase,
+                                       RtlImageNtHeader( mod_entry->DllBase ),
+                                       (IMAGE_ARM64EC_METADATA *)mod_metadata, FALSE );
                 continue;
             }
             ERR( "arm64ec_process_init_dispatchers: re-patching %s metadata\n",
@@ -1058,17 +1132,23 @@ static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec
 }
 
 /*******************************************************************
- *         arm64ec_update_hybrid_metadata
+ *         apply_hybrid_metadata
+ *
+ * do_protect: NtProtect the section RW around the stores. Required for
+ * typical DLL .rdata/.data that may not be writable. Must stay FALSE for
+ * ntdll — NtProtect of ntdll .data runs the iOS IAT-sync and rewrites a
+ * live pointer. ntdll .data is already writable.
  */
-void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
-                                     const IMAGE_ARM64EC_METADATA *metadata )
+static void apply_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+                                   const IMAGE_ARM64EC_METADATA *metadata,
+                                   BOOL do_protect )
 {
     DWORD i, protect_old;
     const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
 
     /* assume that all pointers are in the same section */
-    ERR( "arm64ec_update_hybrid_metadata: module=%p dispatch_call_rva=%lx check_call=%p\n",
-         module, (unsigned long)metadata->__os_arm64x_dispatch_call, arm64x_check_call );
+    ERR( "arm64ec_update_hybrid_metadata: module=%p dispatch_call_rva=%lx check_call=%p protect=%d\n",
+         module, (unsigned long)metadata->__os_arm64x_dispatch_call, arm64x_check_call, do_protect );
     /* The dispatcher globals must be non-NULL before they are written into a
      * slot: a NULL here becomes `blr x16` -> pc=0 in every module that gets
      * this metadata (build 15 died at ucrtbase+0x90f18 exactly that way). */
@@ -1087,10 +1167,14 @@ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
             void *base = get_rva( module, sec->VirtualAddress );
             SIZE_T size = sec->Misc.VirtualSize;
 
-            NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, PAGE_READWRITE, &protect_old );
+            if (do_protect)
+                NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, PAGE_READWRITE, &protect_old );
 
-            /* Arm the always-on report for the slot the crash reads through. */
-            watch_rva = metadata->__os_arm64x_dispatch_call_no_redirect;
+            /* Arm the always-on report for the slot the crash reads through.
+             * Other modules: ucrtbase's no_redirect. ntdll: dispatch_call
+             * (rva 0xd2ea0), which 14:59 read as 0. */
+            watch_rva = do_protect ? metadata->__os_arm64x_dispatch_call_no_redirect
+                                   : metadata->__os_arm64x_dispatch_call;
 
 #define SET_FUNC(func,val) update_hybrid_pointer( module, sec, metadata->func, val )
             SET_FUNC( __os_arm64x_dispatch_call, arm64x_check_call );
@@ -1109,11 +1193,22 @@ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
             SET_FUNC( SetX64InformationFunctionPointer, __os_arm64x_set_x64_information );
 #undef SET_FUNC
 
-            NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, protect_old, &protect_old );
+            if (do_protect)
+                NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, protect_old, &protect_old );
+            else
+                ERR( "ntdll hybrid dispatch_call rva=%lx pe=%p\n",
+                     (unsigned long)metadata->__os_arm64x_dispatch_call,
+                     *(void **)get_rva( module, metadata->__os_arm64x_dispatch_call ) );
             return;
         }
     }
     ERR( "module %p no section found for %lx\n", module, metadata->__os_arm64x_dispatch_call );
+}
+
+void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+                                     const IMAGE_ARM64EC_METADATA *metadata )
+{
+    apply_hybrid_metadata( module, nt, metadata, TRUE );
 }
 
 
@@ -1444,6 +1539,39 @@ ULONG arm64ec_sync_bound_iat_slots(void)
             ERR( "[iat-sync]   %s GetCommandLineA slot rva=%lx pe-value=%p\n",
                  debugstr_w( entry->BaseDllName.Buffer ),
                  (unsigned long)gcla_rva, (void *)gcla );
+        /* FH6 FNV-1a's every loaded module's export names. Log whether the
+         * Wine-only strings are still in the mapped image this process hashes. */
+        {
+            IMAGE_NT_HEADERS *nth = RtlImageNtHeader( module );
+            SIZE_T img = nth ? nth->OptionalHeader.SizeOfImage : 0;
+            const char *p = (const char *)module;
+            unsigned unix_n = 0, dos_n = 0, ver_n = 0;
+            SIZE_T i;
+
+            /* Skip the game image; a full-byte scan of 100MB+ stalls boot. */
+            if (img > 16 * 1024 * 1024) continue;
+
+            /* Split so hide-wine-exports.py cannot rewrite the needles. */
+            {
+                char unix_need[24], dos_need[23], ver_need[17];
+                memcpy( unix_need, "wine_get_", 9 );
+                memcpy( unix_need + 9, "unix_file_name", 15 );
+                memcpy( dos_need, "wine_get_", 9 );
+                memcpy( dos_need + 9, "dos_file_name", 14 );
+                memcpy( ver_need, "wine_get_", 9 );
+                memcpy( ver_need + 9, "version", 8 );
+                for (i = 0; img >= 23 && i + 23 <= img; i++)
+                {
+                    if (p[i] != 'w') continue;
+                    if (!memcmp( p + i, unix_need, 23 )) unix_n++;
+                    else if (!memcmp( p + i, dos_need, 22 )) dos_n++;
+                    else if (!memcmp( p + i, ver_need, 16 )) ver_n++;
+                }
+            }
+            if (unix_n || dos_n || ver_n)
+                ERR( "[wine-export] %s mapped=%p unix=%u dos=%u version=%u\n",
+                     debugstr_w( entry->BaseDllName.Buffer ), module, unix_n, dos_n, ver_n );
+        }
     }
 
     ERR( "[iat-sync] done: %lu hybrid module(s), %lu slot(s), %lu bound, "
@@ -1803,6 +1931,7 @@ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
 {
     ARM64_NT_CONTEXT arm_ctx;
 
+    x64_debug_save( (const ARM64EC_NT_CONTEXT *)context );
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
     return syscall_NtContinue( &arm_ctx, alertable );
 }
@@ -1811,6 +1940,7 @@ NTSTATUS SYSCALL_API NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
 {
     ARM64_NT_CONTEXT arm_ctx;
 
+    x64_debug_save( (const ARM64EC_NT_CONTEXT *)context );
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
     return syscall_NtContinueEx( &arm_ctx, args );
 }
@@ -2243,10 +2373,20 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
 
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
+    ARM64EC_NT_CONTEXT *ec = (ARM64EC_NT_CONTEXT *)context;
+    ULONG want = ec->ContextFlags;
+    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( want ) };
     NTSTATUS status = syscall_NtGetContextThread( handle, &arm_ctx );
 
-    if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx );
+    if (!status)
+    {
+        context_arm_to_x64( ec, &arm_ctx );
+        /* ml1256: restore the x64 debug registers memset wiped. Other-thread
+         * GetContext still cannot see the target's DRs (those live in that
+         * thread's cpu-area); the VEH that declined the #UD reads its own. */
+        if (x64_debug_is_self( handle ) && (want & CONTEXT_AMD64_DEBUG_REGISTERS))
+            x64_debug_load( ec );
+    }
 
     /* ml715: WHAT THE CALLER ACTUALLY RECEIVES.
      *
@@ -2585,6 +2725,140 @@ static BOOL ios_bulk_protect_suppressed( const char *via, void *addr, SIZE_T siz
     return TRUE;
 }
 
+/* FH6 15:49: after 12 raw syscalls the game VirtualProtect'd ntdll .data
+ * (0x71F3372000+0x2000, PAGE_EXECUTE_READWRITE). FEX treated that as "this
+ * is now x64 code", copied the PE view of the page (on-disk zeros) over the
+ * pool copy ARM64 ntdll actually reads, and wiped pBeginSimulation at
+ * rva 0xd2ea0. The next dispatch_emulation did ldr x11,[ntdll+0xd2ea0];
+ * blr check_call with x11=0. The protect itself is honest (Denuvo is
+ * allowed to change ntdll's protection); the FEX notify is not, because
+ * this is data with live function pointers, not a code page. */
+static BOOL ios_data_exec_suppressed( const char *via, void *addr, SIZE_T size, ULONG prot )
+{
+    static int said;
+    LDR_DATA_TABLE_ENTRY *mod;
+    IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    DWORD i;
+    ULONG_PTR rva;
+    const ULONG exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+    if (!(prot & exec_mask)) return FALSE;
+    if (LdrFindEntryForAddress( addr, &mod ) || !mod || !mod->DllBase) return FALSE;
+    nt = RtlImageNtHeader( mod->DllBase );
+    if (!nt) return FALSE;
+    rva = (ULONG_PTR)addr - (ULONG_PTR)mod->DllBase;
+    sec = IMAGE_FIRST_SECTION( nt );
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+    {
+        ULONG_PTR start = sec->VirtualAddress;
+        ULONG_PTR end = start + sec->Misc.VirtualSize;
+        if (rva < start || rva >= end) continue;
+        if (sec->Characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE))
+            return FALSE;
+        if (said < 16)
+        {
+            said++;
+            ERR( "[exec-data] SUPPRESSED via=%s %p+%p prot=%lx module=%s rva=%lx "
+                 "chars=%lx (PE data, not code; FEX copy would clobber live ARM64 .data)\n",
+                 via, addr, (void *)size, (unsigned long)prot,
+                 debugstr_w( mod->BaseDllName.Buffer ), (unsigned long)rva,
+                 (unsigned long)sec->Characteristics );
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL ios_protect_notify_suppressed( const char *via, void *addr, SIZE_T size, ULONG prot )
+{
+    /* DroidDeck's Denuvo preset forwards every genuine exec protect to FEX
+     * (SMCChecks=full). A PE data page made RWX is that case — the game is
+     * allowed to run code it puts there. Only the allocator-sized non-exec
+     * wall is suppressed. */
+    return ios_bulk_protect_suppressed( via, addr, size, prot );
+}
+
+/* 16:08: unix NtProtect IAT-syncs PE file zeros over the ARM64 pool copy of
+ * ntdll .data. DroidDeck never does that copy (one mapping, mprotect in place).
+ * The guest protect itself is honest and still runs. After it, write the live
+ * FEX hooks into the PE view and unix_ios_sync_pe_write them into the pool RW
+ * alias — the same 8-byte path the loader uses for CHPE slots. */
+#define IOS_FEX_HOOK_COUNT 21
+
+static void *ios_fex_hooks_saved[IOS_FEX_HOOK_COUNT];
+static BYTE *ios_fex_hooks_pe;
+static BOOL ios_fex_hooks_live;
+static void *ios_fex_hooks_begin;
+
+static void ios_sync_pe_slot( void *pe_slot, void *value )
+{
+    struct ios_sync_pe_write_params params;
+
+    *(void **)pe_slot = value;
+    if (!__wine_unixlib_handle) return;
+    params.address = pe_slot;
+    params.size = sizeof(void *);
+    params.synced = 0;
+    WINE_UNIX_CALL( unix_ios_sync_pe_write, &params );
+}
+
+static void ios_save_fex_hooks( BYTE *pe_page )
+{
+    const void **src = (const void **)&pBTCpu64FlushInstructionCache;
+    SIZE_T i;
+
+    for (i = 0; i < IOS_FEX_HOOK_COUNT; i++) ios_fex_hooks_saved[i] = (void *)src[i];
+    ios_fex_hooks_pe = pe_page;
+    ios_fex_hooks_begin = pBeginSimulation;
+    ios_fex_hooks_live = TRUE;
+}
+
+static void ios_restore_fex_hooks( const char *via )
+{
+    void **src = (void **)&pBTCpu64FlushInstructionCache;
+    BYTE *pool_page = (BYTE *)((ULONG_PTR)&pBTCpu64FlushInstructionCache & ~(ULONG_PTR)0xfff);
+    SIZE_T i;
+
+    if (!ios_fex_hooks_live) return;
+    for (i = 0; i < IOS_FEX_HOOK_COUNT; i++)
+    {
+        src[i] = ios_fex_hooks_saved[i];
+        if (ios_fex_hooks_pe && ios_fex_hooks_saved[i])
+            ios_sync_pe_slot( ios_fex_hooks_pe + ((BYTE *)&src[i] - pool_page),
+                              ios_fex_hooks_saved[i] );
+    }
+    if (!pBeginSimulation && ios_fex_hooks_begin)
+        pBeginSimulation = ios_fex_hooks_begin;
+    ERR( "[exec-data] restore via=%s pBeginSimulation=%p saved=%p\n",
+         via, pBeginSimulation, ios_fex_hooks_begin );
+}
+
+static void ios_finish_ntdll_data_preserve( void )
+{
+    ios_restore_fex_hooks( "post-notify" );
+    ios_fex_hooks_live = FALSE;
+}
+
+static NTSTATUS syscall_protect_preserving_ntdll_data(
+    HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG new_prot, ULONG *old_prot )
+{
+    BYTE *pe_page = (BYTE *)*addr_ptr;
+    SIZE_T n = *size_ptr;
+    BOOL preserve = ios_data_exec_suppressed( "save", pe_page, n, new_prot );
+    NTSTATUS st;
+
+    if (preserve)
+    {
+        ios_save_fex_hooks( pe_page );
+        ERR( "[exec-data] save pBeginSimulation=%p pe=%p\n", pBeginSimulation, pe_page );
+    }
+    st = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+    if (preserve) ios_restore_fex_hooks( "post-unix" );
+    return st;
+}
+
 NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                              ULONG new_prot, ULONG *old_prot )
 {
@@ -2614,7 +2888,7 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
          * managing a reservation. Modules inside it keep their own real mappings and their
          * own protections, so suppressing the notification cannot lose a genuine
          * executability transition — whereas forwarding it loses ALL of them. */
-        if (!ios_bulk_protect_suppressed( "cur-pre", *addr_ptr, *size_ptr, new_prot ))
+        if (!ios_protect_notify_suppressed( "cur-pre", *addr_ptr, *size_ptr, new_prot ))
             pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );
     }
 
@@ -2662,7 +2936,7 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
         {
             void *req_addr = *addr_ptr;
             SIZE_T req_size = *size_ptr;
-            NTSTATUS st = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+            NTSTATUS st = syscall_protect_preserving_ntdll_data( process, addr_ptr, size_ptr, new_prot, old_prot );
 
             execreq_n++;
             ERR( "[exec-req] #%d addr=%p size=%p new_prot=%lx -> status=%08x%s%s\n",
@@ -2673,8 +2947,9 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
             if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                              *addr_ptr, *size_ptr, 2, new_prot, st );
             else if (pNotifyMemoryProtect
-                     && !ios_bulk_protect_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
+                     && !ios_protect_notify_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
                 pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, st );
+            ios_finish_ntdll_data_preserve();
             /* ml1259: this early return skipped the leave, so the thread kept
              * InSyscallCallback set and its next notifications to FEX (protect,
              * flush, alloc) were dropped until something else cleared it. */
@@ -2683,14 +2958,15 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
         }
     }
 
-    status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+    status = syscall_protect_preserving_ntdll_data( process, addr_ptr, size_ptr, new_prot, old_prot );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                       *addr_ptr, *size_ptr, 2, new_prot, status );
     else if (pNotifyMemoryProtect
-             && !ios_bulk_protect_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
+             && !ios_protect_notify_suppressed( "cur-post", *addr_ptr, *size_ptr, new_prot ))
         pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, TRUE, status );
 
+    ios_finish_ntdll_data_preserve();
     leave_syscall_callback();
     return status;
 }
@@ -2732,6 +3008,14 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
     ARM64_NT_CONTEXT arm_ctx;
 
+    if (x64_debug_is_self( handle ))
+        x64_debug_save( (const ARM64EC_NT_CONTEXT *)context );
+    else if ( ((const ARM64EC_NT_CONTEXT *)context)->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS )
+    {
+        static LONG n;
+        if (InterlockedIncrement( &n ) <= 8)
+            ERR( "[x64-dr] ml1256 SET other-thread handle=%p ignored (no per-target store yet)\n", handle );
+    }
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
@@ -2906,8 +3190,8 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
              * for a sibling handle and the protect is queued here rather than taking the
              * is_current branch ml203 guarded — which is why that fix logged nothing while
              * the wipe still happened. Guard it identically. */
-            if (ios_bulk_protect_suppressed( "xproc", (void *)entry->addr, entry->size,
-                                             entry->args[0] )) break;
+            if (ios_protect_notify_suppressed( "xproc", (void *)entry->addr, entry->size,
+                                               entry->args[0] )) break;
             pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
             break;
@@ -3312,6 +3596,75 @@ static void ios_fatal_probe( const CONTEXT *ctx )
 }
 
 static void ios_tlswatch_pe_arm( const char *where );
+
+/* iOS-Madeira ml1250: DOES THE PROTECTION DECRYPT BEFORE IT GIVES UP?
+ *
+ * A protected title can carry per-function encrypted prologues whose first
+ * byte is not a valid 64-bit instruction. On a working machine the title's own
+ * exception handler decrypts that function in place and returns
+ * ExceptionContinueExecution. Here the handler is reached and then returns
+ * ExceptionContinueSearch, and Wine unwinds to the unhandled filter.
+ *
+ * Two very different causes look identical in a log: the protection decided not
+ * to decrypt at all (a licence/tamper verdict), or it decrypted and something
+ * else then failed. The bytes at the faulting address separate them, and they
+ * are the only evidence that does: snapshot them at dispatch, and read them
+ * again when a handler declines.
+ *
+ * Reads go through NtReadVirtualMemory, which returns a status instead of
+ * faulting, and this runs inside exception dispatch, so it allocates nothing,
+ * takes no lock and recurses into nothing. */
+static ULONG_PTR ml1250_ud_addr;
+static BYTE ml1250_ud_before[16];
+static LONG ml1250_ud_armed, ml1250_ud_reports;
+
+static void ml1250_ud_snapshot( EXCEPTION_RECORD *rec )
+{
+    SIZE_T got = 0;
+
+    ml1250_ud_armed = 0;
+    ml1250_ud_addr = 0;
+    if (!rec || rec->ExceptionCode != STATUS_ILLEGAL_INSTRUCTION || !rec->ExceptionAddress) return;
+    if (!NT_SUCCESS( NtReadVirtualMemory( NtCurrentProcess(), rec->ExceptionAddress,
+                                          ml1250_ud_before, sizeof(ml1250_ud_before), &got ) )
+        || got != sizeof(ml1250_ud_before)) return;
+    ml1250_ud_addr = (ULONG_PTR)rec->ExceptionAddress;
+    ml1250_ud_armed = 1;
+}
+
+static void ml1250_ud_report( const char *where )
+{
+    BYTE after[16];
+    SIZE_T got = 0;
+    int i, same = 1;
+
+    if (!ml1250_ud_armed) return;
+    ml1250_ud_armed = 0;
+    if (InterlockedIncrement( &ml1250_ud_reports ) > 16) return;
+    if (!NT_SUCCESS( NtReadVirtualMemory( NtCurrentProcess(), (void *)ml1250_ud_addr,
+                                          after, sizeof(after), &got ) )
+        || got != sizeof(after))
+    {
+        ERR( "[ud-decrypt] %s at %p: unreadable afterwards, undecidable\n",
+             where, (void *)ml1250_ud_addr );
+        return;
+    }
+    for (i = 0; i < (int)sizeof(after); i++) if (after[i] != ml1250_ud_before[i]) same = 0;
+    if (same)
+        ERR( "[ud-decrypt] %s at %p: BYTES UNCHANGED (%02x%02x%02x%02x%02x%02x%02x%02x) "
+             "-- the protection never decrypted this function\n",
+             where, (void *)ml1250_ud_addr, ml1250_ud_before[0], ml1250_ud_before[1],
+             ml1250_ud_before[2], ml1250_ud_before[3], ml1250_ud_before[4],
+             ml1250_ud_before[5], ml1250_ud_before[6], ml1250_ud_before[7] );
+    else
+        ERR( "[ud-decrypt] %s at %p: DECRYPTED (%02x%02x%02x%02x%02x%02x%02x%02x -> "
+             "%02x%02x%02x%02x%02x%02x%02x%02x) -- the handler wrote plaintext and still declined\n",
+             where, (void *)ml1250_ud_addr, ml1250_ud_before[0], ml1250_ud_before[1],
+             ml1250_ud_before[2], ml1250_ud_before[3], ml1250_ud_before[4],
+             ml1250_ud_before[5], ml1250_ud_before[6], ml1250_ud_before[7],
+             after[0], after[1], after[2], after[3], after[4], after[5], after[6], after[7] );
+}
+
 NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 {
     if (rec && rec->ExceptionCode == 0x406D1388) ios_tlswatch_pe_arm( "call_seh_handlers entry" );
@@ -3520,6 +3873,13 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
             InterlockedExchange( &in_probe, 0 );
         }
     }
+
+    /* ml1250: before the walk, keep the bytes the #UD was raised on. The
+     * handlers are the only thing that could decrypt them, and whether they
+     * changed is the one fact that separates "never decrypted" (a verdict
+     * against us) from "decrypted and still gave up". Independent of the
+     * ml811 probe above, which is itself recursion-guarded. */
+    ml1250_ud_snapshot( rec );
 
     context.AMD64_Context = *orig_context;
     context.ContextFlags &= ~0x40; /* Clear xstate flag. */
@@ -3918,6 +4278,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) return STATUS_NONCONTINUABLE_EXCEPTION;
                 return STATUS_SUCCESS;
             case ExceptionContinueSearch:
+                ml1250_ud_report( "EC handler declined" );
                 break;
             case ExceptionNestedException:
                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
@@ -3947,6 +4308,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) return STATUS_NONCONTINUABLE_EXCEPTION;
                 return STATUS_SUCCESS;
             case ExceptionContinueSearch:
+                ml1250_ud_report( "TEB handler declined" );
                 break;
             case ExceptionNestedException:
                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
@@ -3993,6 +4355,14 @@ __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
  */
 static void dispatch_syscall( ARM64_NT_CONTEXT *context )
 {
+    static LONG sysn;
+
+    if (sysn < 12 && InterlockedIncrement( &sysn ) <= 12)
+        ERR( "[ec-syscall] #%d nr=%llx pc=%p invoke=%p x0=%p x1=%p\n",
+             (int)sysn, (unsigned long long)context->X8, (void *)(ULONG_PTR)context->Pc,
+             invoke_arm64ec_syscall, (void *)(ULONG_PTR)context->X0,
+             (void *)(ULONG_PTR)context->X1 );
+
     if (context->X8 < __nb_syscalls)  /* syscall number in rax */
     {
         context->X0 = context->X4;  /* get first param from r10 */
@@ -4010,6 +4380,21 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
 {
     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
     context_arm_to_x64( context, arm_ctx );
+    x64_debug_load( context );
+    /* Do not mark CONTEXT_AMD64_DEBUG_REGISTERS on a context that still has
+     * zero DRs: NtContinue would then save zeros and we would believe the
+     * guest armed them (14:38, 24 false SETs, valid=1, dr7=0). */
+    if (!context->AMD64_Dr7 && !context->AMD64_Dr0 && !context->AMD64_Dr1 &&
+        !context->AMD64_Dr2 && !context->AMD64_Dr3)
+        context->ContextFlags &= ~CONTEXT_AMD64_DEBUG_REGISTERS;
+    if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+    {
+        static LONG dr_n;
+        if (InterlockedIncrement( &dr_n ) <= 8)
+            ERR( "[x64-dr] ml1256 EXC #UD rip=%p dr0=%p dr7=%p valid=%u\n",
+                 rec->ExceptionAddress, (void *)(ULONG_PTR)context->AMD64_Dr0,
+                 (void *)(ULONG_PTR)context->AMD64_Dr7, ec_state()->dr_valid );
+    }
     /* iOS-Madeira task#34 probe: FEX's LogMan output is invisible on iOS (its
      * write(2) resolves to the PE CRT's WriteFile → unplumbed std handle),
      * so trace the guest-exception conversion from the wine side. Rate-

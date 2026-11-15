@@ -1730,5 +1730,10 @@
 # or 'wine_' (for user-visible functions) to avoid namespace conflicts.
 
 # Unix files
+# wine_get_unix_file_name is a Wine-only named export. Forza Horizon 6 FNV-1a's
+# every loaded module's export names looking for 0xb2dc38a8e4baecd (exactly this
+# string); finding it skips decrypt-map setup. Windows does not export it.
+# tools/wcp/hide-wine-exports.py rewrites the name in the PE that actually
+# ships, and in shell32's import of it, so a guest PEB walk sees Windows.
 @ cdecl wine_get_unix_file_name(wstr)
 @ cdecl wine_get_dos_file_name(str)

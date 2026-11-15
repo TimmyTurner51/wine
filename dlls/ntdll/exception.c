@@ -111,6 +111,54 @@ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG f
         RtlEnterCriticalSection( &vectored_handlers_section );
         if (first) InsertHeadList( handler_list, &handler->entry );
         else InsertTailList( handler_list, &handler->entry );
+#ifdef __arm64ec__
+        /* iOS-Madeira ml1252: WHO registers an exception handler, and from where?
+         *
+         * [veh-chain] (ml1251) showed the chain holds exactly one handler when
+         * the #UD lands -- a Dr0-Dr3/Dr7 single-step harness that declines. So
+         * either the protected title's decryptor was never registered, or it was
+         * registered and removed, and those need opposite work: a loader/import
+         * problem versus a lifetime problem.
+         *
+         * The only way to tell them apart is to watch registrations rather than
+         * the chain, because a handler that was added and taken away again leaves
+         * no trace in the chain at dispatch time. Logged here, with the calling
+         * module resolved from the return address, so the report names the
+         * component that did it instead of an opaque code address.
+         *
+         * Runs inside the critical section with no allocation; the blamed module
+         * is resolved by RtlPcToFileHeader, which only walks the loader list. */
+        {
+            static LONG add_n;
+            LONG n = InterlockedIncrement( &add_n );
+            if (n <= 24)
+            {
+                void *module = NULL;
+                UNICODE_STRING *name = NULL;
+                LDR_DATA_TABLE_ENTRY *entry = NULL;
+                /* ml1254: resolve the CALLER's pointer, not the stored one.
+                 *
+                 * The probe used to pass handler->func, which is
+                 * RtlEncodePointer( func ) -- a value XORed with a per-process
+                 * cookie -- so RtlPcToFileHeader could never match it and every
+                 * registration in every run printed `module=...0 ?`. The log
+                 * from 11:17 and 11:37 therefore named no module at all, which
+                 * is the one thing this probe exists to say: WHO registers an
+                 * exception handler and from where.
+                 *
+                 * The stored value stays encoded -- that is the ABI's own
+                 * encoding, not ours to change -- and only the report uses the
+                 * raw pointer the caller supplied. */
+                RtlPcToFileHeader( func, &module );
+                if (module && !LdrFindEntryForAddress( module, &entry ) && entry)
+                    name = &entry->BaseDllName;
+                ERR( "[veh-add] ml1254 #%ld func=%p module=%p %s order=%s\n", n, func,
+                     module,
+                     name && name->Buffer ? debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ) : "?",
+                     first ? "first" : "last" );
+            }
+        }
+#endif
         RtlLeaveCriticalSection( &vectored_handlers_section );
     }
     return handler;
@@ -121,6 +169,7 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
 {
     PLIST_ENTRY mark, entry;
     ULONG ret = FALSE;
+    void *removed_func = NULL;
 
     RtlEnterCriticalSection( &vectored_handlers_section );
     mark = handler_list;
@@ -129,12 +178,44 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
         VECTORED_HANDLER *curr_handler = CONTAINING_RECORD( entry, VECTORED_HANDLER, entry );
         if (curr_handler == handler)
         {
+            /* ml1254: capture the identity before ReleaseEntryList/free can make
+             * this handler unreadable, and report the DECODED pointer -- the
+             * stored one is RtlEncodePointer( func ), so the old line named a
+             * function nobody could attribute to a module. */
+            removed_func = RtlDecodePointer( curr_handler->func );
             if (!--*curr_handler->count) RemoveEntryList( entry );
-            else handler = NULL;  /* don't free it yet */
+            /* `handler` stays set only when the count reached zero: the caller
+             * frees it in that case and must not in the other. */
+            else handler = NULL;
             ret = TRUE;
             break;
         }
     }
+#ifdef __arm64ec__
+    /* ml1252: a removal is what makes "registered then gone" look identical to
+     * "never registered" in the chain. Name the one that declined the #UD, so a
+     * vanishing decryptor is visible rather than inferred. ml1254 adds the
+     * function and its module, which is what makes the two cases tell apart:
+     * one registration of a Dr0-Dr7 harness is the anti-debug code, a second
+     * registration that is then removed is a decryptor's lifetime. */
+    if (ret && handler_list == &vectored_exception_handlers && removed_func)
+    {
+        static LONG rem_n;
+        if (InterlockedIncrement( &rem_n ) <= 24)
+        {
+            void *module = NULL;
+            UNICODE_STRING *name = NULL;
+            LDR_DATA_TABLE_ENTRY *mentry = NULL;
+            RtlPcToFileHeader( removed_func, &module );
+            if (module && !LdrFindEntryForAddress( module, &mentry ) && mentry)
+                name = &mentry->BaseDllName;
+            ERR( "[veh-add] ml1254 REMOVED func=%p module=%p %s (remove #%ld)\n",
+                 removed_func, module,
+                 name && name->Buffer ? debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ) : "?",
+                 rem_n );
+        }
+    }
+#endif
     RtlLeaveCriticalSection( &vectored_handlers_section );
     if (ret) RtlFreeHeap( GetProcessHeap(), 0, handler );
     return ret;
@@ -158,6 +239,48 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
     except_ptrs.ContextRecord = context;
 
     RtlEnterCriticalSection( &vectored_handlers_section );
+
+#ifdef __arm64ec__
+    /* iOS-Madeira ml1251: IS THE PROTECTION'S DECRYPTOR IN THIS CHAIN AT ALL?
+     *
+     * A protected title can carry per-function encrypted prologues whose first
+     * byte is not a valid instruction; its own handler decrypts the function
+     * and returns EXCEPTION_CONTINUE_EXECUTION. Such a decryptor is normally a
+     * VECTORED handler, because a vectored handler is the only kind that runs
+     * before the frame-based walk and can resume at the faulting address.
+     *
+     * Whether that handler exists here cannot be inferred from the log: the
+     * per-handler lines in this function are TRACE, and Madeira captures no
+     * trace channels at all, so an EMPTY chain and a chain of handlers that all
+     * decline look identical. It matters because they call for opposite work --
+     * a registration problem in Wine versus a verdict from the protection.
+     *
+     * Reports the chain length and each entry once per process, and each
+     * handler's verdict below. The critical section is already held, so this
+     * walks the list rather than locking it again, and it formats into the log
+     * only -- no allocation, no recursion. */
+    if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+    {
+        static LONG ih_n;
+        if (InterlockedIncrement( &ih_n ) <= 4)
+        {
+            unsigned int count = 0;
+            PLIST_ENTRY scan;
+            ERR( "[veh-chain] ml1251 #%ld code=%08x addr=%p tid=%04x\n", ih_n,
+                 (int)rec->ExceptionCode, rec->ExceptionAddress,
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
+            for (scan = vectored_exception_handlers.Flink; scan != &vectored_exception_handlers; scan = scan->Flink)
+            {
+                VECTORED_HANDLER *v = CONTAINING_RECORD( scan, VECTORED_HANDLER, entry );
+                if (++count > 32) break;
+                ERR( "[veh-chain] ml1251   #%u handler=%p\n", count, RtlDecodePointer( v->func ) );
+            }
+            ERR( "[veh-chain] ml1251 %s (%u handler(s)); the frame-based walk runs next\n",
+                 count ? "checking them in order" : "EMPTY -- nothing can decrypt a function here",
+                 count );
+        }
+    }
+#endif
 
     mark = &vectored_exception_handlers;
     entry = mark->Flink;
@@ -209,6 +332,18 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 #endif
         ret = func( &except_ptrs );
 #ifdef __arm64ec__
+        /* ml1251: what each vectored handler decided about the #UD. A
+         * CONTINUE_EXECUTION here means the protection decrypted the function
+         * and the frame-based walk never runs; CONTINUE_SEARCH means it saw the
+         * fault and passed, which is a verdict rather than a missing handler. */
+        if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+        {
+            static LONG ihv_n;
+            if (InterlockedIncrement( &ihv_n ) <= 16)
+                ERR( "[veh-chain] ml1251 handler %p -> %ld (%s)\n", func, (long)ret,
+                     ret == EXCEPTION_CONTINUE_EXECUTION ? "CONTINUE_EXECUTION: decrypted, resuming" :
+                     ret == EXCEPTION_CONTINUE_SEARCH ? "CONTINUE_SEARCH: declined" : "other" );
+        }
         if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
         {
             static LONG vehr_n;
