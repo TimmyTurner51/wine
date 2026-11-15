@@ -1212,6 +1212,73 @@ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
 }
 
 
+/* FH6 FNV-1a's every loaded module's export names with offset 0x811c9dc5
+ * and prime 0x1000193 (64-bit accum). 0xb2dc38a8e4baecd is exactly
+ * wine_get_unix_file_name. Walk the real export directory of every PEB
+ * module, not a hybrid-only byte scan, so a remaining hit names the DLL. */
+#define DENVUO_UNIX_EXPORT_HASH 0xb2dc38a8e4baecdULL
+
+static UINT64 denuvo_fnv_export_name( const unsigned char *s )
+{
+    UINT64 h = 0x811c9dc5ull;
+    for ( ; *s; s++ )
+    {
+        unsigned char c = *s;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        h ^= c;
+        h *= 0x1000193ull;
+    }
+    return h;
+}
+
+void arm64ec_log_denuvo_export_hashes( const char *when )
+{
+    LIST_ENTRY *list, *entry;
+    unsigned hits = 0, wine_n = 0, mods = 0;
+
+    if (!RtlGetCurrentPeb() || !RtlGetCurrentPeb()->LdrData) return;
+    list = &RtlGetCurrentPeb()->LdrData->InLoadOrderModuleList;
+    ERR( "[wine-export] census via=%s\n", when );
+    for (entry = list->Flink; entry != list; entry = entry->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *mod =
+            CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        IMAGE_EXPORT_DIRECTORY *exp;
+        ULONG exp_size = 0, i;
+        const DWORD *names;
+
+        mods++;
+        if (!mod->DllBase) continue;
+        exp = RtlImageDirectoryEntryToData( mod->DllBase, TRUE,
+                                            IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size );
+        if (!exp || !exp->AddressOfNames || !exp->NumberOfNames) continue;
+        names = get_rva( mod->DllBase, exp->AddressOfNames );
+        for (i = 0; i < exp->NumberOfNames; i++)
+        {
+            const char *nm;
+            UINT64 h;
+            nm = get_rva( mod->DllBase, names[i] );
+            if (!nm || !nm[0]) continue;
+            h = denuvo_fnv_export_name( (const unsigned char *)nm );
+            if (h == DENVUO_UNIX_EXPORT_HASH)
+            {
+                hits++;
+                ERR( "[wine-export] HIT unix-hash %s export=%s\n",
+                     debugstr_w( mod->BaseDllName.Buffer ), nm );
+            }
+            else if (!memcmp( nm, "wine_", 5 ) || !memcmp( nm, "__wine", 6 ))
+            {
+                wine_n++;
+                if (wine_n <= 40)
+                    ERR( "[wine-export] other %s export=%s hash=%llx\n",
+                         debugstr_w( mod->BaseDllName.Buffer ), nm, (unsigned long long)h );
+            }
+        }
+    }
+    ERR( "[wine-export] census via=%s mods=%u unix-hits=%u other-wine=%u\n",
+         when, mods, hits, wine_n );
+}
+
 /*******************************************************************
  *         arm64ec_sync_bound_iat_slots
  *
@@ -1539,45 +1606,13 @@ ULONG arm64ec_sync_bound_iat_slots(void)
             ERR( "[iat-sync]   %s GetCommandLineA slot rva=%lx pe-value=%p\n",
                  debugstr_w( entry->BaseDllName.Buffer ),
                  (unsigned long)gcla_rva, (void *)gcla );
-        /* FH6 FNV-1a's every loaded module's export names. Log whether the
-         * Wine-only strings are still in the mapped image this process hashes. */
-        {
-            IMAGE_NT_HEADERS *nth = RtlImageNtHeader( module );
-            SIZE_T img = nth ? nth->OptionalHeader.SizeOfImage : 0;
-            const char *p = (const char *)module;
-            unsigned unix_n = 0, dos_n = 0, ver_n = 0;
-            SIZE_T i;
-
-            /* Skip the game image; a full-byte scan of 100MB+ stalls boot. */
-            if (img > 16 * 1024 * 1024) continue;
-
-            /* Split so hide-wine-exports.py cannot rewrite the needles. */
-            {
-                char unix_need[24], dos_need[23], ver_need[17];
-                memcpy( unix_need, "wine_get_", 9 );
-                memcpy( unix_need + 9, "unix_file_name", 15 );
-                memcpy( dos_need, "wine_get_", 9 );
-                memcpy( dos_need + 9, "dos_file_name", 14 );
-                memcpy( ver_need, "wine_get_", 9 );
-                memcpy( ver_need + 9, "version", 8 );
-                for (i = 0; img >= 23 && i + 23 <= img; i++)
-                {
-                    if (p[i] != 'w') continue;
-                    if (!memcmp( p + i, unix_need, 23 )) unix_n++;
-                    else if (!memcmp( p + i, dos_need, 22 )) dos_n++;
-                    else if (!memcmp( p + i, ver_need, 16 )) ver_n++;
-                }
-            }
-            if (unix_n || dos_n || ver_n)
-                ERR( "[wine-export] %s mapped=%p unix=%u dos=%u version=%u\n",
-                     debugstr_w( entry->BaseDllName.Buffer ), module, unix_n, dos_n, ver_n );
-        }
     }
 
     ERR( "[iat-sync] done: %lu hybrid module(s), %lu slot(s), %lu bound, "
          "%lu trap filler, %lu rebound, %lu synced\n",
          (unsigned long)modules, (unsigned long)slots, (unsigned long)bound,
          (unsigned long)filler, (unsigned long)rebound, (unsigned long)synced );
+    arm64ec_log_denuvo_export_hashes( "iat-sync" );
     return synced;
 }
 
@@ -2855,7 +2890,11 @@ static NTSTATUS syscall_protect_preserving_ntdll_data(
         ERR( "[exec-data] save pBeginSimulation=%p pe=%p\n", pBeginSimulation, pe_page );
     }
     st = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
-    if (preserve) ios_restore_fex_hooks( "post-unix" );
+    if (preserve)
+    {
+        ios_restore_fex_hooks( "post-unix" );
+        arm64ec_log_denuvo_export_hashes( "ntdll-data-exec" );
+    }
     return st;
 }
 

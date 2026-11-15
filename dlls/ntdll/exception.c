@@ -278,6 +278,7 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
             ERR( "[veh-chain] ml1251 %s (%u handler(s)); the frame-based walk runs next\n",
                  count ? "checking them in order" : "EMPTY -- nothing can decrypt a function here",
                  count );
+            if (!count) arm64ec_log_denuvo_export_hashes( "empty-veh" );
         }
     }
 #endif
@@ -686,6 +687,14 @@ ULONG WINAPI RtlRemoveVectoredContinueHandler( PVOID handler )
  */
 PVOID WINAPI DECLSPEC_HOTPATCH RtlAddVectoredExceptionHandler( ULONG first, PVECTORED_EXCEPTION_HANDLER func )
 {
+#ifdef __arm64ec__
+    {
+        static LONG enter_n;
+        LONG n = InterlockedIncrement( &enter_n );
+        if (n <= 24)
+            ERR( "[veh-add] enter #%ld first=%lu func=%p\n", n, (unsigned long)first, func );
+    }
+#endif
     return add_vectored_handler( &vectored_exception_handlers, first, func );
 }
 
