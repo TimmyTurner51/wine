@@ -1178,11 +1178,16 @@ static HMODULE find_loaded_module_ansi( const char *name )
     return NULL;
 }
 
+/* The loader's probe filler for an import slot it has not resolved yet. It is
+ * NOT a pointer, and it is numerically larger than any VA, so it must be tested
+ * for explicitly rather than by size. */
+#define IAT_TRAP_FILLER 0xccccccccccccccccULL
+
 ULONG arm64ec_sync_bound_iat_slots(void)
 {
     PEB *peb = RtlGetCurrentPeb();
     LIST_ENTRY *link;
-    ULONG modules = 0, slots = 0, bound = 0, synced = 0, rebound = 0;
+    ULONG modules = 0, slots = 0, bound = 0, synced = 0, rebound = 0, filler = 0;
 
     /* Unconditional entry marker. ml1225 emitted nothing at all and that was
      * ambiguous: "the function never ran" and "it returned at the ldr NULL
@@ -1204,7 +1209,7 @@ ULONG arm64ec_sync_bound_iat_slots(void)
         void *module = entry->DllBase;
         IMAGE_ARM64EC_METADATA *meta;
         IMAGE_IMPORT_DESCRIPTOR *desc;
-        ULONG mslots = 0, msynced = 0, munbound = 0, size;
+        ULONG mslots = 0, msynced = 0, munbound = 0, mfiller = 0, size;
         int have_gcla = 0;
         ULONG_PTR gcla = 0;
 
@@ -1236,13 +1241,20 @@ ULONG arm64ec_sync_bound_iat_slots(void)
                 /* Is the PE view bound? A bound slot holds a VA, and every VA
                  * in this process is above 4 GB: PE images load near
                  * 0x71fe..., the JIT pool near 0x153..., FEX's arena at
-                 * 0x7c00.... An UNBOUND slot still holds its hint/name RVA
+                 * 0x7c00.... An UNBOUND slot holds either its hint/name RVA
                  * from the file -- kernel32's GetCommandLineA slot reads
-                 * 0x63fc8 -- which is under 4 GB and is NOT a target. Testing
-                 * `>= 0x10000` here instead would have classified that RVA as
-                 * bound and copied it into the pool, recreating the exact
-                 * failure this function exists to prevent. */
-                if (iat->u1.Function >= 0x100000000ULL)
+                 * 0x63fc8, under 4 GB -- or the 0xcc trap filler.
+                 *
+                 * The filler is the trap this test fell into first. It is
+                 * 0xcccccccccccccccc, a 64-bit value far above 4 GB, so a bare
+                 * `>= 0x100000000` test calls it "already bound" and copies it
+                 * into the pool verbatim. The 01:20 run reported "932
+                 * already bound, 0 unbound" for kernel32 and then faulted with
+                 * `thunk -> slot = 0xcccccccccccccccc`: the sync had carried
+                 * the filler across instead of resolving over it. Filler is
+                 * never a target, so it takes the resolve path. */
+                if (iat->u1.Function >= 0x100000000ULL &&
+                    iat->u1.Function != IAT_TRAP_FILLER)
                 {
                     /* Already bound in the PE view: this is the case that only
                      * needs carrying across to the pool. */
@@ -1253,6 +1265,8 @@ ULONG arm64ec_sync_bound_iat_slots(void)
                     }
                     continue;
                 }
+
+                if (iat->u1.Function == IAT_TRAP_FILLER) filler++;
 
                 /* Still an rva: the loader never bound it here either. Resolve
                  * it from the provider's export directory. RtlFindExported-
@@ -1307,20 +1321,23 @@ ULONG arm64ec_sync_bound_iat_slots(void)
 
         modules++;
         slots += mslots;
-        bound += mslots - munbound;
+        bound += mslots - munbound - mfiller;
         synced += msynced;
-        ERR( "[iat-sync] %s: %lu slot(s), %lu already bound, %lu unbound, %lu synced to pool\n",
+        filler += mfiller;
+        ERR( "[iat-sync] %s: %lu slot(s), %lu already bound, %lu unbound, "
+             "%lu trap filler, %lu synced to pool\n",
              debugstr_w( entry->BaseDllName.Buffer ), (unsigned long)mslots,
-             (unsigned long)(mslots - munbound), (unsigned long)munbound,
-             (unsigned long)msynced );
+             (unsigned long)(mslots - munbound - mfiller), (unsigned long)munbound,
+             (unsigned long)mfiller, (unsigned long)msynced );
         if (have_gcla)
             ERR( "[iat-sync]   %s GetCommandLineA -> %p\n",
                  debugstr_w( entry->BaseDllName.Buffer ), (void *)gcla );
     }
 
-    ERR( "[iat-sync] done: %lu hybrid module(s), %lu slot(s), %lu bound, %lu rebound, %lu synced\n",
+    ERR( "[iat-sync] done: %lu hybrid module(s), %lu slot(s), %lu bound, "
+         "%lu trap filler, %lu rebound, %lu synced\n",
          (unsigned long)modules, (unsigned long)slots, (unsigned long)bound,
-         (unsigned long)rebound, (unsigned long)synced );
+         (unsigned long)filler, (unsigned long)rebound, (unsigned long)synced );
     return synced;
 }
 
