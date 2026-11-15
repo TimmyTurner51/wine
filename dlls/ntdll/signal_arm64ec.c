@@ -1183,6 +1183,74 @@ static HMODULE find_loaded_module_ansi( const char *name )
  * for explicitly rather than by size. */
 #define IAT_TRAP_FILLER 0xccccccccccccccccULL
 
+/*******************************************************************
+ *         sync_hotpatched_thunks
+ *
+ * Make the POOL copy of every hotpatched import thunk agree with the file.
+ *
+ * build/wine-patches/0001 gives each x64 import thunk the hotpatch prologue
+ * Forza's anti-tamper inspects:
+ *
+ *     48 8d a4 24 00 00 00 00   lea rsp,[rsp+0]
+ *     ff 25 <rel32>             jmp *__imp_x(%rip)
+ *
+ * ExitToX64 decodes exactly this shape from the address in x9, and x9 is a POOL
+ * address because that is the copy the guest executes. On kernel32+0x35a70 the
+ * pool copy's rel32 reads 0x11402, which lands on rva 0x46e80 -- the gap
+ * between .hexpthk (0x40000+0x1cc0) and .rdata (0x50000), uninitialised, so it
+ * reads as 0xcc filler. The FILE's rel32 is 0x1abd2, landing on rva 0x50650,
+ * which really is GetCommandLineA's IAT slot (verified against the built
+ * kernel32.dll: bytes `48 8d a4 24 00 00 00 00 ff 25 d2 ab 01 00`).
+ *
+ * So the thunk the guest decodes points at nothing, while the slot the loader
+ * bound sits somewhere else entirely. ExitToX64's ml1209 workaround re-derives
+ * the slot from the PE copy and falls back to the pool-derived slot when that
+ * read looks unbound -- and the fallback is the 0xcc address. Repairing the
+ * data removes the disagreement instead of teaching every consumer about it.
+ *
+ * Only the 4-byte rel32 is written, only with the value the PE view already
+ * holds, and only where the full 10-byte prologue matched, so a false positive
+ * writes back the bytes that were already there. */
+static ULONG sync_hotpatched_thunks( void *module, ULONG *found )
+{
+    const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
+    ULONG i, hits = 0, synced = 0;
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+    {
+        const BYTE *p = get_rva( module, sec->VirtualAddress );
+        const BYTE *end = p + sec->Misc.VirtualSize;
+
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        for (; p + 14 <= end; p++)
+        {
+            struct ios_sync_pe_write_params params;
+
+            if (p[0] != 0x48 || p[1] != 0x8d || p[2] != 0xa4 || p[3] != 0x24) continue;
+            if (p[4] || p[5] || p[6] || p[7]) continue;
+            if (p[8] != 0xff || p[9] != 0x25) continue;
+
+            hits++;
+            params.address = (void *)(p + 10);
+            params.size = sizeof(ULONG);
+            params.synced = 0;
+            if (__wine_unixlib_handle)
+            {
+                /* size 4 takes unixcall_ios_sync_pe_write's byte-copy branch
+                 * (ios_jit_sync_write), not the pointer branch: a rel32 is an
+                 * integer displacement, and translating it as a VA would be
+                 * the same class of mistake as the 0xcc boundness test. */
+                WINE_UNIX_CALL( unix_ios_sync_pe_write, &params );
+                if (params.synced) synced++;
+            }
+            p += 13;  /* past this thunk's rel32 */
+        }
+    }
+    *found += hits;
+    return synced;
+}
+
 ULONG arm64ec_sync_bound_iat_slots(void)
 {
     PEB *peb = RtlGetCurrentPeb();
@@ -1339,11 +1407,17 @@ ULONG arm64ec_sync_bound_iat_slots(void)
         bound += mslots - munbound - mfiller;
         synced += msynced;
         filler += mfiller;
-        ERR( "[iat-sync] %s: %lu slot(s), %lu already bound, %lu unbound, "
-             "%lu trap filler, %lu synced to pool\n",
-             debugstr_w( entry->BaseDllName.Buffer ), (unsigned long)mslots,
-             (unsigned long)(mslots - munbound - mfiller), (unsigned long)munbound,
-             (unsigned long)mfiller, (unsigned long)msynced );
+        {
+            ULONG thunks = 0;
+            ULONG tsynced = sync_hotpatched_thunks( module, &thunks );
+            ERR( "[iat-sync] %s: %lu slot(s), %lu already bound, %lu unbound, "
+                 "%lu trap filler, %lu synced to pool; hotpatched thunks %lu found, "
+                 "%lu rel32 synced\n",
+                 debugstr_w( entry->BaseDllName.Buffer ), (unsigned long)mslots,
+                 (unsigned long)(mslots - munbound - mfiller), (unsigned long)munbound,
+                 (unsigned long)mfiller, (unsigned long)msynced,
+                 (unsigned long)thunks, (unsigned long)tsynced );
+        }
         if (have_gcla)
             ERR( "[iat-sync]   %s GetCommandLineA slot rva=%lx pe-value=%p\n",
                  debugstr_w( entry->BaseDllName.Buffer ),
