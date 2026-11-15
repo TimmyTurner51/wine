@@ -140,7 +140,7 @@ struct ios_get_fex_arena_params
 struct ios_sync_pe_write_params
 {
     void *address;       /* IN: address in the original PE image */
-    ULONG size;          /* IN: bounded to a single DWORD for TLS indices */
+    ULONG size;          /* IN: 4 for TLS indices, 8 for pointer slots */
     ULONG synced;        /* OUT: 1 if a JIT-pool copy existed and was updated */
 };
 
