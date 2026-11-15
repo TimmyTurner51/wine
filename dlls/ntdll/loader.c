@@ -98,6 +98,11 @@ unsigned int ios_teb_tsd_offset = 0;
 ULONG_PTR ios_fex_arena_base = 0;
 ULONG_PTR ios_fex_arena_end = 0;   /* exclusive */
 unixlib_handle_t __wine_unixlib_handle = 0;
+/* Must be initialized so they land in the same .data fragment as
+ * ios_fex_arena_* (rva ~0xd0bf8, first page). Uninitialized copies sat at
+ * rva 0xd2788, inside the 8KB Denuvo VirtualProtect's at rva 0xd2000. */
+BYTE *ios_ntdll_data_exec_pe = NULL;
+SIZE_T ios_ntdll_data_exec_size = 0;
 
 /* windows directory */
 const WCHAR windows_dir[] = L"C:\\windows";

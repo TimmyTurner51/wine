@@ -179,6 +179,8 @@ extern void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
 extern void invoke_arm64ec_syscall(void);
 extern void arm64ec_notify_image_map( void *base );
 extern void arm64ec_notify_image_unmap( void *base );
+extern BYTE *ios_ntdll_data_exec_pe;
+extern SIZE_T ios_ntdll_data_exec_size;
 
 extern void *__os_arm64x_check_call;
 extern void *__os_arm64x_check_icall;

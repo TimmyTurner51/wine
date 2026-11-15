@@ -1809,7 +1809,7 @@ DEFINE_SYSCALL(NtQuerySystemTime, (LARGE_INTEGER *time))
 DEFINE_SYSCALL(NtQueryTimer, (HANDLE handle, TIMER_INFORMATION_CLASS class, void *info, ULONG len, ULONG *ret_len))
 DEFINE_SYSCALL(NtQueryTimerResolution, (ULONG *min_res, ULONG *max_res, ULONG *current_res))
 DEFINE_SYSCALL(NtQueryValueKey, (HANDLE handle, const UNICODE_STRING *name, KEY_VALUE_INFORMATION_CLASS info_class, void *info, DWORD length, DWORD *result_len))
-DEFINE_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
+DEFINE_WRAPPED_SYSCALL(NtQueryVirtualMemory, (HANDLE process, LPCVOID addr, MEMORY_INFORMATION_CLASS info_class, PVOID buffer, SIZE_T len, SIZE_T *res_len))
 DEFINE_SYSCALL(NtQueryVolumeInformationFile, (HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length, FS_INFORMATION_CLASS info_class))
 DEFINE_SYSCALL(NtQueueApcThread, (HANDLE handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
 DEFINE_SYSCALL(NtQueueApcThreadEx, (HANDLE handle, HANDLE reserve_handle, PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3))
@@ -2830,38 +2830,68 @@ static BYTE *ios_fex_hooks_pe;
 static BOOL ios_fex_hooks_live;
 static void *ios_fex_hooks_begin;
 
+static void ios_hex16( char out[48], const BYTE *p )
+{
+    static const char hex[] = "0123456789abcdef";
+    BYTE b[16];
+    unsigned i;
+
+    memset( b, 0xee, sizeof(b) );
+    __TRY
+    {
+        memcpy( b, p, sizeof(b) );
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        memcpy( out, "FAULT", 6 );
+        return;
+    }
+    __ENDTRY
+    for (i = 0; i < 16; i++)
+    {
+        out[i * 3] = hex[b[i] >> 4];
+        out[i * 3 + 1] = hex[b[i] & 0xf];
+        out[i * 3 + 2] = (i == 15) ? 0 : ' ';
+    }
+}
+
 static void ios_dump_ntdll_data_views( const char *when )
 {
-    BYTE *pe = ios_fex_hooks_pe;
+    /* ios_fex_hooks_pe lives in the 8KB Denuvo writes (rva 0xd3f00). Use the
+     * sticky pointer in the first .data page (loader.c) instead. */
+    BYTE *pe = ios_ntdll_data_exec_pe;
     BYTE *pool = (BYTE *)((ULONG_PTR)&pBTCpu64FlushInstructionCache & ~(ULONG_PTR)0xfff);
     MEMORY_BASIC_INFORMATION mbi;
     SIZE_T got = 0;
-    BYTE pb[16], qb[16];
+    unsigned hook_off = (unsigned)((ULONG_PTR)&pBeginSimulation & 0xfff);
+    static const unsigned offs[] = { 0x000, 0x800, 0xea0, 0x1f00 };
     unsigned i;
     char pe_hex[48], pool_hex[48];
 
     if (!pe) return;
     memset( &mbi, 0, sizeof(mbi) );
-    if (NT_SUCCESS( NtQueryVirtualMemory( NtCurrentProcess(), pe, MemoryBasicInformation,
-                                          &mbi, sizeof(mbi), &got ) ))
-        ERR( "[exec-data] query via=%s pe=%p Base=%p Protect=%lx AllocProtect=%lx State=%lx Type=%lx Region=%lx\n",
+    if (NT_SUCCESS( syscall_NtQueryVirtualMemory( NtCurrentProcess(), pe, MemoryBasicInformation,
+                                                  &mbi, sizeof(mbi), &got ) ))
+        ERR( "[exec-data] query via=%s pe=%p Base=%p unixProtect=%lx AllocProtect=%lx State=%lx Type=%lx Region=%lx\n",
              when, pe, mbi.BaseAddress, (unsigned long)mbi.Protect,
              (unsigned long)mbi.AllocationProtect, (unsigned long)mbi.State,
              (unsigned long)mbi.Type, (unsigned long)mbi.RegionSize );
-    memcpy( pb, pe, sizeof(pb) );
-    memcpy( qb, pool, sizeof(qb) );
-    for (i = 0; i < 16; i++)
+    got = 0;
+    memset( &mbi, 0, sizeof(mbi) );
+    if (NT_SUCCESS( NtQueryVirtualMemory( NtCurrentProcess(), pe, MemoryBasicInformation,
+                                          &mbi, sizeof(mbi), &got ) ))
+        ERR( "[exec-data] query via=%s pe=%p guestProtect=%lx AllocProtect=%lx Region=%lx\n",
+             when, pe, (unsigned long)mbi.Protect,
+             (unsigned long)mbi.AllocationProtect, (unsigned long)mbi.RegionSize );
+    for (i = 0; i < ARRAY_SIZE(offs); i++)
     {
-        static const char hex[] = "0123456789abcdef";
-        pe_hex[i * 3] = hex[pb[i] >> 4];
-        pe_hex[i * 3 + 1] = hex[pb[i] & 0xf];
-        pe_hex[i * 3 + 2] = (i == 15) ? 0 : ' ';
-        pool_hex[i * 3] = hex[qb[i] >> 4];
-        pool_hex[i * 3 + 1] = hex[qb[i] & 0xf];
-        pool_hex[i * 3 + 2] = (i == 15) ? 0 : ' ';
+        unsigned off = offs[i];
+        if (i == 2) off = hook_off; /* pBeginSimulation's slot in this page */
+        ios_hex16( pe_hex, pe + off );
+        ios_hex16( pool_hex, pool + off );
+        ERR( "[exec-data] bytes via=%s +%x pe=%p %s\n", when, off, pe + off, pe_hex );
+        ERR( "[exec-data] bytes via=%s +%x pool=%p %s\n", when, off, pool + off, pool_hex );
     }
-    ERR( "[exec-data] bytes via=%s pe=%p %s\n", when, pe, pe_hex );
-    ERR( "[exec-data] bytes via=%s pool=%p %s\n", when, pool, pool_hex );
 }
 
 static void ios_sync_pe_slot( void *pe_slot, void *value )
@@ -2939,7 +2969,10 @@ static NTSTATUS syscall_protect_preserving_ntdll_data(
     if (preserve)
     {
         ios_save_fex_hooks( pe_page );
-        ERR( "[exec-data] save pBeginSimulation=%p pe=%p\n", pBeginSimulation, pe_page );
+        ios_ntdll_data_exec_pe = pe_page;
+        ios_ntdll_data_exec_size = n;
+        ERR( "[exec-data] save pBeginSimulation=%p pe=%p size=%p sticky=%p\n",
+             pBeginSimulation, pe_page, (void *)n, ios_ntdll_data_exec_pe );
     }
     st = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
     if (preserve)
@@ -3059,6 +3092,55 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
 
     ios_finish_ntdll_data_preserve();
     leave_syscall_callback();
+    return status;
+}
+
+NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+                                           MEMORY_INFORMATION_CLASS info_class, PVOID buffer,
+                                           SIZE_T len, SIZE_T *res_len )
+{
+    NTSTATUS status = syscall_NtQueryVirtualMemory( process, addr, info_class, buffer, len, res_len );
+
+    /* Wine maps image VirtualProtect(PAGE_EXECUTE_READWRITE) to WRITECOPY|EXEC,
+     * so Query reports PAGE_EXECUTE_WRITECOPY (0x80). Windows after that
+     * protect reports PAGE_EXECUTE_READWRITE (0x40). Denuvo's 17:51 Query of
+     * ntdll .data saw 0x80; remap only that honestly exec-protected page. */
+    if (NT_SUCCESS(status) && info_class == MemoryBasicInformation
+        && buffer && len >= sizeof(MEMORY_BASIC_INFORMATION)
+        && ios_ntdll_data_exec_pe && ios_ntdll_data_exec_size)
+    {
+        BYTE *p = (BYTE *)addr;
+        BYTE *lo = ios_ntdll_data_exec_pe;
+        BYTE *hi = lo + ios_ntdll_data_exec_size;
+
+        if (p >= lo && p < hi)
+        {
+            MEMORY_BASIC_INFORMATION *mbi = buffer;
+            ULONG old = mbi->Protect;
+
+            if (old == PAGE_EXECUTE_WRITECOPY || old == PAGE_WRITECOPY)
+            {
+                mbi->Protect = PAGE_EXECUTE_READWRITE;
+                {
+                    static LONG n;
+                    LONG seq = InterlockedIncrement( &n );
+                    if (seq <= 24)
+                        ERR( "[exec-data] query-win32 #%d addr=%p Protect=%lx->40 AllocProtect=%lx Region=%lx\n",
+                             (int)seq, addr, (unsigned long)old,
+                             (unsigned long)mbi->AllocationProtect,
+                             (unsigned long)mbi->RegionSize );
+                }
+            }
+            else
+            {
+                static LONG n2;
+                LONG seq = InterlockedIncrement( &n2 );
+                if (seq <= 8)
+                    ERR( "[exec-data] query-win32 #%d addr=%p Protect=%lx (no remap)\n",
+                         (int)seq, addr, (unsigned long)old );
+            }
+        }
+    }
     return status;
 }
 
