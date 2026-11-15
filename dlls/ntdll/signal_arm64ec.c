@@ -2872,7 +2872,15 @@ static void ios_restore_fex_hooks( const char *via )
 
 static void ios_finish_ntdll_data_preserve( void )
 {
-    ios_restore_fex_hooks( "post-notify" );
+    /* 17:00: post-unix already restored the hooks. A second restore calls
+     * unix_ios_sync_pe_write, which mprotects the page without EXEC. FEX then
+     * logs [iOS-xrem] via=protect on ntdll .data and drops the SMC interval
+     * the guest VirtualProtect(PAGE_EXECUTE_READWRITE) just armed. Denuvo's
+     * Windows-path gadgets live on that page; without the interval they never
+     * run and the encrypted EA prologue is reached with an empty VEH. */
+    if (!ios_fex_hooks_live) return;
+    ERR( "[exec-data] skip post-notify restore (keeps FEX SMC); pBeginSimulation=%p\n",
+         pBeginSimulation );
     ios_fex_hooks_live = FALSE;
 }
 
