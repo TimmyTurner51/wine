@@ -1231,11 +1231,14 @@ static UINT64 denuvo_fnv_export_name( const unsigned char *s )
     return h;
 }
 
+static void ios_dump_ntdll_data_views( const char *when );
+
 void arm64ec_log_denuvo_export_hashes( const char *when )
 {
     LIST_ENTRY *list, *entry;
     unsigned hits = 0, wine_n = 0, mods = 0;
 
+    ios_dump_ntdll_data_views( when );
     if (!RtlGetCurrentPeb() || !RtlGetCurrentPeb()->LdrData) return;
     list = &RtlGetCurrentPeb()->LdrData->InLoadOrderModuleList;
     ERR( "[wine-export] census via=%s\n", when );
@@ -2826,6 +2829,40 @@ static void *ios_fex_hooks_saved[IOS_FEX_HOOK_COUNT];
 static BYTE *ios_fex_hooks_pe;
 static BOOL ios_fex_hooks_live;
 static void *ios_fex_hooks_begin;
+
+static void ios_dump_ntdll_data_views( const char *when )
+{
+    BYTE *pe = ios_fex_hooks_pe;
+    BYTE *pool = (BYTE *)((ULONG_PTR)&pBTCpu64FlushInstructionCache & ~(ULONG_PTR)0xfff);
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T got = 0;
+    BYTE pb[16], qb[16];
+    unsigned i;
+    char pe_hex[48], pool_hex[48];
+
+    if (!pe) return;
+    memset( &mbi, 0, sizeof(mbi) );
+    if (NT_SUCCESS( NtQueryVirtualMemory( NtCurrentProcess(), pe, MemoryBasicInformation,
+                                          &mbi, sizeof(mbi), &got ) ))
+        ERR( "[exec-data] query via=%s pe=%p Base=%p Protect=%lx AllocProtect=%lx State=%lx Type=%lx Region=%lx\n",
+             when, pe, mbi.BaseAddress, (unsigned long)mbi.Protect,
+             (unsigned long)mbi.AllocationProtect, (unsigned long)mbi.State,
+             (unsigned long)mbi.Type, (unsigned long)mbi.RegionSize );
+    memcpy( pb, pe, sizeof(pb) );
+    memcpy( qb, pool, sizeof(qb) );
+    for (i = 0; i < 16; i++)
+    {
+        static const char hex[] = "0123456789abcdef";
+        pe_hex[i * 3] = hex[pb[i] >> 4];
+        pe_hex[i * 3 + 1] = hex[pb[i] & 0xf];
+        pe_hex[i * 3 + 2] = (i == 15) ? 0 : ' ';
+        pool_hex[i * 3] = hex[qb[i] >> 4];
+        pool_hex[i * 3 + 1] = hex[qb[i] & 0xf];
+        pool_hex[i * 3 + 2] = (i == 15) ? 0 : ' ';
+    }
+    ERR( "[exec-data] bytes via=%s pe=%p %s\n", when, pe, pe_hex );
+    ERR( "[exec-data] bytes via=%s pool=%p %s\n", when, pool, pool_hex );
+}
 
 static void ios_sync_pe_slot( void *pe_slot, void *value )
 {
