@@ -2850,24 +2850,31 @@ static void ios_save_fex_hooks( BYTE *pe_page )
     ios_fex_hooks_live = TRUE;
 }
 
+DECLSPEC_NOINLINE
 static void ios_restore_fex_hooks( const char *via )
 {
     void **src = (void **)&pBTCpu64FlushInstructionCache;
     BYTE *pool_page = (BYTE *)((ULONG_PTR)&pBTCpu64FlushInstructionCache & ~(ULONG_PTR)0xfff);
-    SIZE_T i;
+    BYTE *pe = ios_fex_hooks_pe;
+    unsigned i, n = IOS_FEX_HOOK_COUNT;
 
     if (!ios_fex_hooks_live) return;
-    for (i = 0; i < IOS_FEX_HOOK_COUNT; i++)
+    /* 17:10: inlined into syscall_protect_preserving_ntdll_data, clang dropped
+     * the trip count. The loop became `str; add #8; b` over the RX pool copy
+     * of ntdll .data (7.3M SIGBUS stores, 59MB+ smashed, never reached the
+     * restore log or FEX's Add SMC). Keep this out of line and the bound in a
+     * local so the 21 writes cannot run away. */
+    for (i = 0; i < n; i++)
     {
-        src[i] = ios_fex_hooks_saved[i];
-        if (ios_fex_hooks_pe && ios_fex_hooks_saved[i])
-            ios_sync_pe_slot( ios_fex_hooks_pe + ((BYTE *)&src[i] - pool_page),
-                              ios_fex_hooks_saved[i] );
+        void *value = ios_fex_hooks_saved[i];
+        src[i] = value;
+        if (pe && value)
+            ios_sync_pe_slot( pe + ((BYTE *)&src[i] - pool_page), value );
     }
     if (!pBeginSimulation && ios_fex_hooks_begin)
         pBeginSimulation = ios_fex_hooks_begin;
-    ERR( "[exec-data] restore via=%s pBeginSimulation=%p saved=%p\n",
-         via, pBeginSimulation, ios_fex_hooks_begin );
+    ERR( "[exec-data] restore via=%s pBeginSimulation=%p saved=%p n=%u\n",
+         via, pBeginSimulation, ios_fex_hooks_begin, n );
 }
 
 static void ios_finish_ntdll_data_preserve( void )
