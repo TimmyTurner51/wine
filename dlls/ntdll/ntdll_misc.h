@@ -164,6 +164,9 @@ extern void sync_init_madeira_lean(void);
 
 #ifdef __arm64ec__
 
+/* ml1223: carry the loader's import bindings into the pool copies before the
+ * DllMain walk; see the comment on the definition in signal_arm64ec.c. */
+extern ULONG arm64ec_sync_bound_iat_slots(void);
 extern NTSTATUS arm64ec_process_init_dispatchers( HMODULE module );
 extern NTSTATUS arm64ec_process_init( HMODULE module );
 extern NTSTATUS arm64ec_thread_init(void);

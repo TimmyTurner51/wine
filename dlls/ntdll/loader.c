@@ -5461,8 +5461,13 @@ static void load_arm64ec_module(void)
      * and xtajit64's own DllMain is a harmless stub, so attaching the root is
      * safe there too. Idempotent: process_attach() early-outs on
      * LDR_PROCESS_ATTACHED. */
-    if ((status = process_attach( wm->ldr.DdagNode, NULL )))
-    {
+    /* Phase 1.4: make the pool copies of the import slots agree with the PE
+     * view before any DllMain runs. ucrtbase's DllMain exits to x64 to call
+     * kernelbase!GetCommandLineA, and ExitToX64 follows that thunk's jmp into
+     * the pool copy of kernel32's IAT, which still held 0xcc trap filler. */
+    arm64ec_sync_bound_iat_slots();
+
+    if ((status = process_attach( wm->ldr.DdagNode, NULL )))    {
         ERR( "process_attach for %s (root+deps) failed, status %lx\n", debugstr_w(module), status );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
@@ -5802,7 +5807,9 @@ void loader_init( CONTEXT *context, void **entry )
          * actctx available so the activeCodePage manifest still applies. */
         locale_init();
         ERR( "loader_init: [iOS] early locale_init done (casemap wired before arm64ec module)\n" );
-        ERR( "loader_init: calling load_arm64ec_module\n" );
+        /* The suffix identifies THIS ntdll: the deployed PE can be shadowed by
+         * the app bundle's copy, and a bare line cannot tell them apart. */
+        ERR( "loader_init: calling load_arm64ec_module [ntdll ml1226 iat-sync v2]\n" );
         load_arm64ec_module();
         ERR( "loader_init: load_arm64ec_module returned, calling update_load_config\n" );
         update_load_config( wm->ldr.DllBase );
