@@ -2864,9 +2864,12 @@ static void ios_dump_ntdll_data_views( const char *when )
     MEMORY_BASIC_INFORMATION mbi;
     SIZE_T got = 0;
     unsigned hook_off = (unsigned)((ULONG_PTR)&pBeginSimulation & 0xfff);
-    static const unsigned offs[] = { 0x000, 0x800, 0xea0, 0x1f00 };
+    static const unsigned offs[] = { 0x000, 0x040, 0x100, 0x800, 0xea0, 0xe70, 0x1f00 };
     unsigned i;
     char pe_hex[48], pool_hex[48];
+    SIZE_T census_n;
+    unsigned pe_nz = 0, pool_nz = 0, split = 0;
+    unsigned first_pe = ~0u, first_pool = ~0u, first_split = ~0u;
 
     if (!pe) return;
     memset( &mbi, 0, sizeof(mbi) );
@@ -2886,11 +2889,35 @@ static void ios_dump_ntdll_data_views( const char *when )
     for (i = 0; i < ARRAY_SIZE(offs); i++)
     {
         unsigned off = offs[i];
-        if (i == 2) off = hook_off; /* pBeginSimulation's slot in this page */
+        if (i == 4) off = hook_off; /* pBeginSimulation's slot in this page */
         ios_hex16( pe_hex, pe + off );
         ios_hex16( pool_hex, pool + off );
         ERR( "[exec-data] bytes via=%s +%x pe=%p %s\n", when, off, pe + off, pe_hex );
         ERR( "[exec-data] bytes via=%s +%x pool=%p %s\n", when, off, pool + off, pool_hex );
+    }
+    census_n = ios_ntdll_data_exec_size ? ios_ntdll_data_exec_size : 0x2000;
+    if (census_n > 0x2000) census_n = 0x2000;
+    for (i = 0; i < census_n; i += 8)
+    {
+        ULONG64 pv = 0, qv = 0;
+        __TRY
+        {
+            memcpy( &pv, pe + i, sizeof(pv) );
+            memcpy( &qv, pool + i, sizeof(qv) );
+        }
+        __EXCEPT_PAGE_FAULT { break; }
+        __ENDTRY
+        if (pv) { pe_nz++; if (first_pe == ~0u) first_pe = i; }
+        if (qv) { pool_nz++; if (first_pool == ~0u) first_pool = i; }
+        if (qv && !pv) { split++; if (first_split == ~0u) first_split = i; }
+    }
+    ERR( "[exec-data] census via=%s pe_nz=%u pool_nz=%u split=%u first_pe=%x first_pool=%x first_split=%x\n",
+         when, pe_nz, pool_nz, split, first_pe, first_pool, first_split );
+    if (first_split != ~0u)
+    {
+        ios_hex16( pe_hex, pe + first_split );
+        ios_hex16( pool_hex, pool + first_split );
+        ERR( "[exec-data] split via=%s +%x pe=%s pool=%s\n", when, first_split, pe_hex, pool_hex );
     }
 }
 
@@ -2988,9 +3015,33 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
 {
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
+    const ULONG exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
     if (!enter_syscall_callback())
         return syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
+
+    /* Denuvo VirtualProtect(ntdll .data, 8KB, RWX) then stores an 8-byte
+     * decrypt pointer and restores WRITECOPY. unix IAT-sync on that restore
+     * copies PE zeros over the pool copy (skip is EXEC-only), wiping the
+     * pointer. Keep the guest EXEC mapping; Query wrap still reports 0x40. */
+    if (is_current && ios_ntdll_data_exec_pe && ios_ntdll_data_exec_size
+        && addr_ptr && size_ptr && !(new_prot & exec_mask))
+    {
+        BYTE *p = (BYTE *)*addr_ptr;
+        SIZE_T n = *size_ptr;
+        BYTE *lo = ios_ntdll_data_exec_pe;
+        BYTE *hi = lo + ios_ntdll_data_exec_size;
+
+        if (p < hi && p + n > lo && (n == ios_ntdll_data_exec_size || n == 0x2000))
+        {
+            ERR( "[exec-data] keep-exec skip restore addr=%p size=%p new_prot=%lx\n",
+                 p, (void *)n, (unsigned long)new_prot );
+            if (old_prot) *old_prot = PAGE_EXECUTE_READWRITE;
+            ios_dump_ntdll_data_views( "keep-exec" );
+            leave_syscall_callback();
+            return STATUS_SUCCESS;
+        }
+    }
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       *addr_ptr, *size_ptr, 2, new_prot, 0 );
@@ -3118,7 +3169,10 @@ NTSTATUS SYSCALL_API NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
             MEMORY_BASIC_INFORMATION *mbi = buffer;
             ULONG old = mbi->Protect;
 
-            if (old == PAGE_EXECUTE_WRITECOPY || old == PAGE_WRITECOPY)
+            /* 18:05 remapped WRITECOPY (0x08) after EXEC was dropped; only
+             * EXECUTE_WRITECOPY (0x80) is the image-RWX Wine reports for an
+             * honest PAGE_EXECUTE_READWRITE. */
+            if (old == PAGE_EXECUTE_WRITECOPY)
             {
                 mbi->Protect = PAGE_EXECUTE_READWRITE;
                 {
