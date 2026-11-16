@@ -2947,6 +2947,53 @@ static void ios_install_wow64_prepare_from_pe( BYTE *pe )
          guest, off );
 }
 
+/* Windows KiUserExceptionDispatcher calls pWow64PrepareForException(rec, ctx)
+ * before RtlDispatchException. Wine's ARM64EC x64 stub (EXP+#KiUserExceptionDispatcher)
+ * does the same, but only if ExitToX64 actually emulates it. ntdll is hybrid, so
+ * ExitToX64 classifies that stub as EC and runs the x64 bytes as ARM64 — the
+ * guest hook never runs. Invoke the hook (a pure-x64 EXE address) through
+ * ExitToX64 yourself; the bitmap then takes enter_jit, matching a Windows
+ * ARM64EC call of an x64 function pointer. */
+DECLSPEC_NOINLINE
+static void ios_call_wow64_prepare( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
+{
+    void *hook = pWow64PrepareForException;
+    void *exitx = __os_arm64x_dispatch_call_no_redirect;
+    BYTE bytes[8];
+
+    if (!hook || !rec || !ctx) return;
+    memset( bytes, 0, sizeof(bytes) );
+    __TRY { memcpy( bytes, (void *)(ULONG_PTR)ctx->Rip, sizeof(bytes) ); }
+    __EXCEPT_PAGE_FAULT { }
+    __ENDTRY
+    ERR( "[ki-path] calling pWow64PrepareForException=%p ExitToX64=%p rec=%p ctx=%p Rip=%p bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+         hook, exitx, rec, ctx, (void *)(ULONG_PTR)ctx->Rip,
+         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7] );
+    if (exitx)
+    {
+        __asm__ volatile(
+            "mov x0, %0\n\t"
+            "mov x1, %1\n\t"
+            "mov x9, %2\n\t"
+            "mov x16, %3\n\t"
+            "blr x16"
+            :
+            : "r"(rec), "r"(ctx), "r"(hook), "r"(exitx)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+              "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
+              "memory" );
+    }
+    else
+        pWow64PrepareForException( rec, (CONTEXT *)ctx );
+    memset( bytes, 0, sizeof(bytes) );
+    __TRY { memcpy( bytes, (void *)(ULONG_PTR)ctx->Rip, sizeof(bytes) ); }
+    __EXCEPT_PAGE_FAULT { }
+    __ENDTRY
+    ERR( "[ki-path] pWow64PrepareForException returned Rip=%p code=%08x bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+         (void *)(ULONG_PTR)ctx->Rip, (unsigned int)rec->ExceptionCode,
+         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7] );
+}
+
 static void ios_sync_pe_slot( void *pe_slot, void *value )
 {
     struct ios_sync_pe_write_params params;
@@ -5060,10 +5107,16 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                      (unsigned int)rec->ExceptionCode, context,
                      (void *)(ULONG_PTR)context->AMD64_Context.Rsp,
                      (void *)(ULONG_PTR)context->AMD64_Context.Rip,
-                     (pWow64PrepareForException || patched) ? "x64-THUNK (guest hook runs)" : "direct dispatch",
+                     pWow64PrepareForException ? "call-hook then ARM64 dispatch" :
+                     (patched ? "x64-THUNK (guest hook runs)" : "direct dispatch"),
                      patched, pWow64PrepareForException );
         }
-        if (pWow64PrepareForException || patched)
+        if (pWow64PrepareForException)
+            ios_call_wow64_prepare( rec, &context->AMD64_Context );
+        /* The x64 stub only calls that hook and rets; ARM64 dispatch_exception
+         * then walks VEH. Returning the stub would ExitToX64 into ntdll x64
+         * bytes classified as EC. Still take the stub if the game patched it. */
+        if (patched)
             return KiUserExceptionDispatcher_thunk;
     }
     return NULL;
