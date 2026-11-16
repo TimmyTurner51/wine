@@ -2864,7 +2864,7 @@ static void ios_dump_ntdll_data_views( const char *when )
     MEMORY_BASIC_INFORMATION mbi;
     SIZE_T got = 0;
     unsigned hook_off = (unsigned)((ULONG_PTR)&pBeginSimulation & 0xfff);
-    static const unsigned offs[] = { 0x000, 0x040, 0x100, 0x800, 0xea0, 0xe70, 0x1f00 };
+    static const unsigned offs[] = { 0x000, 0x040, 0x100, 0x510, 0x800, 0xea0, 0xe70, 0x1f00 };
     unsigned i;
     char pe_hex[48], pool_hex[48];
     SIZE_T census_n;
@@ -2889,7 +2889,7 @@ static void ios_dump_ntdll_data_views( const char *when )
     for (i = 0; i < ARRAY_SIZE(offs); i++)
     {
         unsigned off = offs[i];
-        if (i == 4) off = hook_off; /* pBeginSimulation's slot in this page */
+        if (i == 5) off = hook_off; /* pBeginSimulation's slot in this page */
         ios_hex16( pe_hex, pe + off );
         ios_hex16( pool_hex, pool + off );
         ERR( "[exec-data] bytes via=%s +%x pe=%p %s\n", when, off, pe + off, pe_hex );
@@ -2913,12 +2913,38 @@ static void ios_dump_ntdll_data_views( const char *when )
     }
     ERR( "[exec-data] census via=%s pe_nz=%u pool_nz=%u split=%u first_pe=%x first_pool=%x first_split=%x\n",
          when, pe_nz, pool_nz, split, first_pe, first_pool, first_split );
+    if (first_pe != ~0u)
+    {
+        ios_hex16( pe_hex, pe + first_pe );
+        ios_hex16( pool_hex, pool + first_pe );
+        ERR( "[exec-data] first-pe via=%s +%x pe=%s pool=%s\n", when, first_pe, pe_hex, pool_hex );
+    }
     if (first_split != ~0u)
     {
         ios_hex16( pe_hex, pe + first_split );
         ios_hex16( pool_hex, pool + first_split );
         ERR( "[exec-data] split via=%s +%x pe=%s pool=%s\n", when, first_split, pe_hex, pool_hex );
     }
+}
+
+/* Denuvo stores its decrypt gadget in ntdll's pWow64PrepareForException
+ * (rva 0xd2510). ARM64 KiUserExceptionDispatcher reads the pool copy of that
+ * pointer (ADRP); the store lands on the PE view. Copy it so the existing
+ * x64-thunk path runs the guest hook, which is what Windows does. */
+static void ios_install_wow64_prepare_from_pe( BYTE *pe )
+{
+    BYTE *pool_page = (BYTE *)((ULONG_PTR)&pWow64PrepareForException & ~(ULONG_PTR)0xfff);
+    unsigned off = (unsigned)((BYTE *)&pWow64PrepareForException - pool_page);
+    void *guest = NULL;
+
+    if (!pe) return;
+    __TRY { guest = *(void **)(pe + off); }
+    __EXCEPT_PAGE_FAULT { return; }
+    __ENDTRY
+    if (!guest || guest == pWow64PrepareForException) return;
+    pWow64PrepareForException = guest;
+    ERR( "[exec-data] pWow64PrepareForException=%p from pe+%x (x64 exception thunk)\n",
+         guest, off );
 }
 
 static void ios_sync_pe_slot( void *pe_slot, void *value )
@@ -3037,6 +3063,7 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
             ERR( "[exec-data] keep-exec skip restore addr=%p size=%p new_prot=%lx\n",
                  p, (void *)n, (unsigned long)new_prot );
             if (old_prot) *old_prot = PAGE_EXECUTE_READWRITE;
+            ios_install_wow64_prepare_from_pe( p );
             ios_dump_ntdll_data_views( "keep-exec" );
             leave_syscall_callback();
             return STATUS_SUCCESS;
@@ -5019,7 +5046,13 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     {
         int patched = memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
                               sizeof(KiUserExceptionDispatcher_orig) ) != 0;
-        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        /* Dual-map: Denuvo's store hit the PE view of pWow64PrepareForException.
+         * ADRP here reads the pool copy. Pull the live PE slot before deciding
+         * whether the x64 thunk (Windows KiUserExceptionDispatcher hook) runs. */
+        if (ios_ntdll_data_exec_pe)
+            ios_install_wow64_prepare_from_pe( ios_ntdll_data_exec_pe );
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION
+            || rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
         {
             static LONG kipath_n;
             if (kipath_n < 60 && InterlockedIncrement( &kipath_n ) <= 60)
