@@ -2947,6 +2947,66 @@ static void ios_install_wow64_prepare_from_pe( BYTE *pe )
          guest, off );
 }
 
+/* The protection's #UD path looks the faulting RIP up in a range map rooted at
+ * forzahorizon6.exe+0xab885b8 (object) / +0xab885c0 (tree). Reading it from our
+ * side separates the two declines we can still be in: the map was never built
+ * (raw RVAs left in the table, or a NULL root) versus the map is live and this
+ * RIP is simply not a member. The walk mirrors the guest's own comparisons
+ * (key at +0x20, left +0x0, right +0x10, end-of-branch flag at +0x19) and is
+ * read-only, bounded, and fault-guarded. */
+static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
+{
+    const ULONG_PTR img = 0x140000000;
+    ULONG_PTR rip = (ULONG_PTR)ctx->Rip, obj = 0, root = 0, table[8];
+    unsigned i;
+
+    __TRY
+    {
+        obj = *(ULONG_PTR *)(img + 0xab885b8);
+        root = *(ULONG_PTR *)(img + 0xab885c0);
+        for (i = 0; i < 8; i++) table[i] = *(ULONG_PTR *)(img + 0xab885b8 + i * 8);
+    }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the map header\n" ); return; }
+    __ENDTRY
+    ERR( "[dec-map] code=%08x rip=%p obj=%p root=%p\n",
+         (unsigned int)rec->ExceptionCode, (void *)rip, (void *)obj, (void *)root );
+    ERR( "[dec-map] table %016lx %016lx %016lx %016lx %016lx %016lx %016lx %016lx\n",
+         (unsigned long)table[0], (unsigned long)table[1], (unsigned long)table[2],
+         (unsigned long)table[3], (unsigned long)table[4], (unsigned long)table[5],
+         (unsigned long)table[6], (unsigned long)table[7] );
+    __TRY
+    {
+        ULONG_PTR flagptr = *(ULONG_PTR *)(img + 0xab88560);
+        BYTE wine = flagptr ? *(BYTE *)flagptr : 0xff;
+        ERR( "[dec-map] wine-flag ptr=%p value=%02x\n", (void *)flagptr, wine );
+    }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the wine flag\n" ); }
+    __ENDTRY
+    if (root < 0x10000 || root >= 0x8000000000ULL)
+    {
+        ERR( "[dec-map] root is not a pointer -- the map was never built\n" );
+        return;
+    }
+    __TRY
+    {
+        ULONG_PTR cur = *(ULONG_PTR *)root;
+        for (i = 0; i < 12 && cur >= 0x10000 && cur < 0x8000000000ULL; i++)
+        {
+            ULONG_PTR key = *(ULONG_PTR *)(cur + 0x20);
+            ULONG_PTR left = *(ULONG_PTR *)cur;
+            ULONG_PTR right = *(ULONG_PTR *)(cur + 0x10);
+            BYTE end = *(BYTE *)(cur + 0x19);
+            ERR( "[dec-map] node[%u]=%p key=%p end=%02x left=%p right=%p%s\n",
+                 i, (void *)cur, (void *)key, end, (void *)left, (void *)right,
+                 key == rip ? "  <== MATCH" : "" );
+            if (end) break;
+            cur = key < rip ? right : left;
+        }
+    }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault while walking the tree\n" ); return; }
+    __ENDTRY
+}
+
 /* Windows KiUserExceptionDispatcher calls pWow64PrepareForException(rec, ctx)
  * before RtlDispatchException. Wine's ARM64EC x64 stub (EXP+#KiUserExceptionDispatcher)
  * does the same, but only if ExitToX64 actually emulates it. ntdll is hybrid, so
@@ -2969,6 +3029,7 @@ static void ios_call_wow64_prepare( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
     ERR( "[ki-path] calling pWow64PrepareForException=%p ExitToX64=%p rec=%p ctx=%p Rip=%p bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
          hook, exitx, rec, ctx, (void *)(ULONG_PTR)ctx->Rip,
          bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7] );
+    if (rec->ExceptionCode == 0xc000001d) ios_probe_denuvo_map( rec, ctx );
     if (exitx)
     {
         __asm__ volatile(
