@@ -2970,10 +2970,9 @@ static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
     __ENDTRY
     ERR( "[dec-map] code=%08x rip=%p obj=%p root=%p\n",
          (unsigned int)rec->ExceptionCode, (void *)rip, (void *)obj, (void *)root );
-    ERR( "[dec-map] table %016lx %016lx %016lx %016lx %016lx %016lx %016lx %016lx\n",
-         (unsigned long)table[0], (unsigned long)table[1], (unsigned long)table[2],
-         (unsigned long)table[3], (unsigned long)table[4], (unsigned long)table[5],
-         (unsigned long)table[6], (unsigned long)table[7] );
+    ERR( "[dec-map] table %p %p %p %p %p %p %p %p\n",
+         (void *)table[0], (void *)table[1], (void *)table[2], (void *)table[3],
+         (void *)table[4], (void *)table[5], (void *)table[6], (void *)table[7] );
     __TRY
     {
         ULONG_PTR flagptr = *(ULONG_PTR *)(img + 0xab88560);
