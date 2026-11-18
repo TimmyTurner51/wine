@@ -2947,62 +2947,196 @@ static void ios_install_wow64_prepare_from_pe( BYTE *pe )
          guest, off );
 }
 
-/* The protection's #UD path looks the faulting RIP up in a range map rooted at
- * forzahorizon6.exe+0xab885b8 (object) / +0xab885c0 (tree). Reading it from our
- * side separates the two declines we can still be in: the map was never built
- * (raw RVAs left in the table, or a NULL root) versus the map is live and this
- * RIP is simply not a member. The walk mirrors the guest's own comparisons
- * (key at +0x20, left +0x0, right +0x10, end-of-branch flag at +0x19) and is
- * read-only, bounded, and fault-guarded. */
+/* MSVC std::map as this binary builds it: a container object whose +8 is the
+ * header node; header[_Left] is the root, [_Parent] +0x8, [_Right] +0x10,
+ * [_Isnil] +0x19, and the key starts at [_Myval] +0x20. The protection keys its
+ * #UD map by RIP, so counting entries and printing the keys says whether the
+ * faulting address was registered at all -- the one thing the launch log could
+ * not show. Read-only, bounded, fault-guarded. */
+static const ULONG_PTR dm_img = 0x140000000;
+static ULONG_PTR dm_obj, dm_root;
+
+static void dm_walk( const char *which, ULONG_PTR cell, ULONG_PTR rip )
+{
+    ULONG_PTR obj, cont, head;
+    unsigned i;
+
+    if (cell < 0x10000 || cell >= 0x8000000000ULL)
+    {
+        ERR( "[dec-map] %s: cell is not a pointer (%p)\n", which, (void *)cell );
+        return;
+    }
+    obj = *(ULONG_PTR *)cell;
+    if (obj < 0x10000 || obj >= 0x8000000000ULL)
+    {
+        ERR( "[dec-map] %s: object is not a pointer (%p) -- never built\n",
+             which, (void *)obj );
+        return;
+    }
+    cont = *(ULONG_PTR *)obj;
+    if (cont < 0x10000 || cont >= 0x8000000000ULL)
+    {
+        ERR( "[dec-map] %s: container is not a pointer (%p)\n", which, (void *)cont );
+        return;
+    }
+    head = *(ULONG_PTR *)(cont + 8);
+    if (head < 0x10000 || head >= 0x8000000000ULL)
+    {
+        ERR( "[dec-map] %s: header is not a pointer (%p)\n", which, (void *)head );
+        return;
+    }
+    ERR( "[dec-map] %s: obj=%p cont=%p head=%p isnil=%02x\n", which, (void *)obj,
+         (void *)cont, (void *)head, *(BYTE *)(head + 0x19) );
+
+    /* The guest's own lower_bound: descend from the header until nil. */
+    {
+        ULONG_PTR bound = cont, node = *(ULONG_PTR *)head, key;
+        for (i = 0; i < 64; i++)
+        {
+            if (*(BYTE *)(node + 0x19)) break;
+            key = *(ULONG_PTR *)(node + 0x20);
+            if (key < rip) node = *(ULONG_PTR *)(node + 0x10);
+            else { bound = node; node = *(ULONG_PTR *)node; }
+        }        if (bound != cont && *(ULONG_PTR *)(bound + 0x20) == rip)
+            ERR( "[dec-map] %s: RIP IS REGISTERED (node=%p key=%p)\n",
+                 which, (void *)bound, (void *)rip );
+        else if (bound == cont)
+            ERR( "[dec-map] %s: RIP not registered (all keys below it)\n", which );
+        else
+            ERR( "[dec-map] %s: RIP not registered; lower_bound key=%p\n",
+                 which, (void *)*(ULONG_PTR *)(bound + 0x20) );
+    }
+
+    /* Count and list the smallest keys: an empty map and a populated one that
+     * simply lacks this RIP call for opposite fixes. */
+    {
+        ULONG_PTR node = *(ULONG_PTR *)head, prev;
+        while (!*(BYTE *)(node + 0x19)) node = *(ULONG_PTR *)node;
+        for (i = 0; i < 16 && !*(BYTE *)(node + 0x19); i++)
+        {
+            ERR( "[dec-map] %s: key[%u]=%p\n", which, i,
+                 (void *)*(ULONG_PTR *)(node + 0x20) );
+            if (!*(BYTE *)(*(ULONG_PTR *)(node + 0x10) + 0x19))
+            {
+                node = *(ULONG_PTR *)(node + 0x10);
+                while (!*(BYTE *)(*(ULONG_PTR *)node + 0x19)) node = *(ULONG_PTR *)node;
+            }
+            else
+            {
+                prev = node;
+                node = *(ULONG_PTR *)(node + 8);
+                while (!*(BYTE *)(node + 0x19) && *(ULONG_PTR *)(node + 0x10) == prev)
+                {
+                    prev = node;
+                    node = *(ULONG_PTR *)(node + 8);
+                }
+            }
+        }
+    }
+}
+
+/* ml1285: a compact second look, taken AFTER the hook returns.
+ *
+ * The probe below says the maps hold nothing when the fault arrives. That leaves
+ * two very different explanations, and they need opposite fixes:
+ *   - the hook never reaches its insert (it takes some other arm and declines),
+ *     so nothing will ever be registered and the harness must be entered earlier;
+ *   - the hook DOES insert (a miss record with target -1, per 0x1453DA482), so the
+ *     map grows one entry per protected call and the fault is a legitimate first
+ *     visit whose owner is a handler that is not on the chain.
+ * Counting the nodes before and after separates them, and the chain validated by
+ * the existing walk (empty MSVC tree: head->_Parent == head) is reused unchanged. */
+static unsigned dm_count( ULONG_PTR head )
+{
+    ULONG_PTR stack[64];
+    unsigned sp = 0, n = 0;
+
+    if (*(BYTE *)(head + 0x19)) return 0;      /* header is nil: an empty tree */
+    stack[sp++] = *(ULONG_PTR *)head;           /* root = header->_Left */
+    while (sp && n < 1000000u)
+    {
+        ULONG_PTR node = stack[--sp];
+        if (node < 0x10000 || node >= 0x8000000000ULL) continue;
+        if (*(BYTE *)(node + 0x19)) continue;   /* nil leaf */
+        n++;
+        if (sp + 2 <= 64) { stack[sp++] = *(ULONG_PTR *)node; stack[sp++] = *(ULONG_PTR *)(node + 0x10); }
+    }
+    return n;
+}
+
+static void dm_summary( const char *which, ULONG_PTR cell, ULONG_PTR rip )
+{
+    ULONG_PTR obj, head, root;
+
+    __TRY
+    {
+        obj = *(ULONG_PTR *)cell;
+        if (obj < 0x10000 || obj >= 0x8000000000ULL) { ERR( "[dec-map] %s: obj=%p\n", which, (void *)obj ); return; }
+        head = *(ULONG_PTR *)obj;                       /* _Myhead lives in the map object */
+        if (head < 0x10000 || head >= 0x8000000000ULL) { ERR( "[dec-map] %s: head=%p\n", which, (void *)head ); return; }
+        root = *(ULONG_PTR *)head;
+
+        ERR( "[dec-map] %s: head=%p root=%p nodes=%u self-ref=%d rip=%p\n", which,
+             (void *)head, (void *)root, dm_count( head ),
+             (*(ULONG_PTR *)(head + 8) == head), (void *)rip );
+
+        if (root != head && *(BYTE *)(root + 0x19) == 0)
+            ERR( "[dec-map] %s: root key=%p value=%p\n", which,
+                 (void *)*(ULONG_PTR *)(root + 0x20), (void *)*(ULONG_PTR *)(root + 0x140) );
+    }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] %s: fault\n", which ); }
+    __ENDTRY
+}
+
 static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
 {
-    const ULONG_PTR img = 0x140000000;
-    ULONG_PTR rip = (ULONG_PTR)ctx->Rip, obj = 0, root = 0, table[8];
+    ULONG_PTR rip = (ULONG_PTR)ctx->Rip;
     unsigned i;
 
     __TRY
     {
-        obj = *(ULONG_PTR *)(img + 0xab885b8);
-        root = *(ULONG_PTR *)(img + 0xab885c0);
-        for (i = 0; i < 8; i++) table[i] = *(ULONG_PTR *)(img + 0xab885b8 + i * 8);
+        dm_obj = *(ULONG_PTR *)(dm_img + 0xab885b8);
+        dm_root = *(ULONG_PTR *)(dm_img + 0xab885c0);
     }
-    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the map header\n" ); return; }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the map cells\n" ); return; }
     __ENDTRY
-    ERR( "[dec-map] code=%08x rip=%p obj=%p root=%p\n",
-         (unsigned int)rec->ExceptionCode, (void *)rip, (void *)obj, (void *)root );
-    ERR( "[dec-map] table %p %p %p %p %p %p %p %p\n",
-         (void *)table[0], (void *)table[1], (void *)table[2], (void *)table[3],
-         (void *)table[4], (void *)table[5], (void *)table[6], (void *)table[7] );
+    ERR( "[dec-map] code=%08x rip=%p ctx.Rip=%p Dr7=%p EFlags=%08x obj=%p root=%p "
+         "nparams=%u addr=%p\n",
+         (unsigned int)rec->ExceptionCode, (void *)rip, (void *)ctx->Rip,
+         (void *)(ULONG_PTR)ctx->Dr7, (unsigned int)ctx->EFlags, (void *)dm_obj,
+         (void *)dm_root, (unsigned int)rec->NumberParameters,
+         (void *)rec->ExceptionAddress );
     __TRY
     {
-        ULONG_PTR flagptr = *(ULONG_PTR *)(img + 0xab88560);
-        BYTE wine = flagptr ? *(BYTE *)flagptr : 0xff;
-        ERR( "[dec-map] wine-flag ptr=%p value=%02x\n", (void *)flagptr, wine );
+        ULONG_PTR flagptr = *(ULONG_PTR *)(dm_img + 0xab88560);
+        ERR( "[dec-map] wine-flag ptr=%p value=%02x\n", (void *)flagptr,
+             flagptr ? *(BYTE *)flagptr : 0xff );
+        ERR( "[dec-map] guard cell=%p\n", (void *)*(ULONG_PTR *)(dm_img + 0xab8bba8) );
     }
-    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the wine flag\n" ); }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the flag cells\n" ); }
     __ENDTRY
-    if (root < 0x10000 || root >= 0x8000000000ULL)
-    {
-        ERR( "[dec-map] root is not a pointer -- the map was never built\n" );
-        return;
-    }
+    __TRY { dm_walk( "obj", dm_img + 0xab885b8, rip ); }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault walking obj\n" ); }
+    __ENDTRY
+    __TRY { dm_walk( "root", dm_img + 0xab885c0, rip ); }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault walking root\n" ); }
+    __ENDTRY
     __TRY
     {
-        ULONG_PTR cur = *(ULONG_PTR *)root;
-        for (i = 0; i < 12 && cur >= 0x10000 && cur < 0x8000000000ULL; i++)
-        {
-            ULONG_PTR key = *(ULONG_PTR *)(cur + 0x20);
-            ULONG_PTR left = *(ULONG_PTR *)cur;
-            ULONG_PTR right = *(ULONG_PTR *)(cur + 0x10);
-            BYTE end = *(BYTE *)(cur + 0x19);
-            ERR( "[dec-map] node[%u]=%p key=%p end=%02x left=%p right=%p%s\n",
-                 i, (void *)cur, (void *)key, end, (void *)left, (void *)right,
-                 key == rip ? "  <== MATCH" : "" );
-            if (end) break;
-            cur = key < rip ? right : left;
-        }
+        /* The initialiser's own progress flags (context struct at +0xab88500):
+         * non-zero where init stores "done" tells whether it ran to the end. */
+        ULONG_PTR s[12];
+        for (i = 0; i < 12; i++) s[i] = *(ULONG_PTR *)(dm_img + 0xab88500 + i * 8);
+        ERR( "[dec-map] ctx+00.. %p %p %p %p %p %p\n",
+             (void *)s[0], (void *)s[1], (void *)s[2], (void *)s[3],
+             (void *)s[4], (void *)s[5] );
+        for (i = 0; i < 12; i++) s[i] = *(ULONG_PTR *)(dm_img + 0xab88590 + i * 8);
+        ERR( "[dec-map] ctx+90.. %p %p %p %p %p %p %p %p %p %p %p %p\n",
+             (void *)s[0], (void *)s[1], (void *)s[2], (void *)s[3], (void *)s[4],
+             (void *)s[5], (void *)s[6], (void *)s[7], (void *)s[8], (void *)s[9],
+             (void *)s[10], (void *)s[11] );
     }
-    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault while walking the tree\n" ); return; }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the context struct\n" ); }
     __ENDTRY
 }
 
@@ -3013,6 +3147,25 @@ static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
  * guest hook never runs. Invoke the hook (a pure-x64 EXE address) through
  * ExitToX64 yourself; the bitmap then takes enter_jit, matching a Windows
  * ARM64EC call of an x64 function pointer. */
+DECLSPEC_NOINLINE
+static ULONG_PTR ios_call_hook( void *hook, void *exitx, void *rec, void *ctx )
+{
+    ULONG_PTR rc = 0;
+    __asm__ volatile(
+        "mov x0, %1\n\t"
+        "mov x1, %2\n\t"
+        "mov x9, %3\n\t"
+        "mov x16, %4\n\t"
+        "blr x16\n\t"
+        "str x0, %0\n\t"
+        : "=m"(rc)
+        : "r"(rec), "r"(ctx), "r"(hook), "r"(exitx)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
+          "memory" );
+    return rc;
+}
+
 DECLSPEC_NOINLINE
 static void ios_call_wow64_prepare( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
 {
@@ -3028,20 +3181,43 @@ static void ios_call_wow64_prepare( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
     ERR( "[ki-path] calling pWow64PrepareForException=%p ExitToX64=%p rec=%p ctx=%p Rip=%p bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
          hook, exitx, rec, ctx, (void *)(ULONG_PTR)ctx->Rip,
          bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7] );
-    if (rec->ExceptionCode == 0xc000001d) ios_probe_denuvo_map( rec, ctx );
+    if (rec->ExceptionCode == 0xc000001d)
+    {
+        ios_probe_denuvo_map( rec, ctx );
+        dm_summary( "pre-obj",  dm_img + 0xab885b8, (ULONG_PTR)ctx->Rip );
+        dm_summary( "pre-root", dm_img + 0xab885c0, (ULONG_PTR)ctx->Rip );
+    }
     if (exitx)
     {
-        __asm__ volatile(
-            "mov x0, %0\n\t"
-            "mov x1, %1\n\t"
-            "mov x9, %2\n\t"
-            "mov x16, %3\n\t"
-            "blr x16"
-            :
-            : "r"(rec), "r"(ctx), "r"(hook), "r"(exitx)
-            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
-              "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
-              "memory" );
+        ULONG_PTR rc = ios_call_hook( hook, exitx, rec, ctx );
+        ERR( "[ki-path] hook returned x0=%p (the stub preserves rax; see 0x1454F21C3)\n", (void *)rc );
+        /* ml1285: did the hook register anything? See dm_summary. */
+        if (rec->ExceptionCode == 0xc000001d)
+        {
+            __TRY
+            {
+                ULONG_PTR a = *(ULONG_PTR *)(dm_img + 0xab885b8);
+                ULONG_PTR b = *(ULONG_PTR *)(dm_img + 0xab885c0);
+                ERR( "[dec-map] after: cells obj=%p root=%p\n", (void *)a, (void *)b );
+            }
+            __EXCEPT_PAGE_FAULT { }
+            __ENDTRY
+            dm_summary( "after-obj",  dm_img + 0xab885b8, (ULONG_PTR)ctx->Rip );
+            dm_summary( "after-root", dm_img + 0xab885c0, (ULONG_PTR)ctx->Rip );
+            /* ml1286: the hook's #UD arm is at 0x1453d9df3 -- it hashes
+             * (code ^ 0xf58ad36680ab1cf9) * 2, compares against
+             * 0xeb15a6cc815639c8 (0xc000001d, i.e. ours), then requires
+             * word[Rip] == 0x0b0f (UD2) and resumes at Rip + 2. Our site holds
+             * "ea e9 6b e6 14" instead, so the arm declines on the OPCODE, not
+             * the exception code. The pre-hash block is an anti-debug shim
+             * (it tests Dr7 at ctx+0x70, breakpoints and single-step), so the
+             * empty decrypt map is expected and not the fault. */
+            if (bytes[0] != 0x0f || bytes[1] != 0x0b)
+                ERR( "[ud-stub] %08x at %p is not UD2 (opcode %02x%02x) -- the "
+                     "protection's UD2 arm cannot skip it and no VEH is registered\n",
+                     (unsigned int)rec->ExceptionCode, (void *)(ULONG_PTR)ctx->Rip,
+                     bytes[0], bytes[1] );
+        }
     }
     else
         pWow64PrepareForException( rec, (CONTEXT *)ctx );
