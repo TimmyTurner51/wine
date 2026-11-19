@@ -281,6 +281,36 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
             if (!count) arm64ec_log_denuvo_export_hashes( "empty-veh" );
         }
     }
+
+    /* iOS-Madeira ml1305: DID THE GAME'S TWO ntdll IMPORTS EVER GET BOUND?
+     *
+     * forzahorizon6.exe imports EXACTLY TWO functions from ntdll --
+     * RtlCaptureContext and RtlGetDeviceFamilyInfoEnum -- and stores both hint
+     * entries as raw RVAs rather than VAs, which is not what a normal linker
+     * emits. In every failing run neither function is ever called, and the
+     * protection installs no handler of any kind before its first encrypted
+     * prologue, so "the imports resolved and simply were never needed" and
+     * "the slots never got a usable address" are indistinguishable from the
+     * log. RtlCaptureContext is the call a #UD handler makes to grab context,
+     * so its slot is the honest indicator that the protection's exception
+     * machinery is reachable at all.
+     *
+     * The ntdll IAT for this image is at RVA 0x639e380. Report both slots at
+     * the fault: a slot holding an address outside ntdll.dll means the import
+     * was never bound (or was rewritten), and a slot holding a real ntdll
+     * address means the protection chose not to use it. */
+    if ((ULONG_PTR)rec->ExceptionAddress >= 0x140000000ull &&
+        (ULONG_PTR)rec->ExceptionAddress <  0x14b3c0000ull)
+    {
+        static LONG gi_n;
+        if (InterlockedIncrement( &gi_n ) <= 4)
+        {
+            const ULONGLONG *slot = (const ULONGLONG *)(ULONG_PTR)0x14639e380ull;
+            ERR( "[game-iat] ml1305 ntdll imports: RtlCaptureContext=%p "
+                 "RtlGetDeviceFamilyInfoEnum=%p (slots %p)\n",
+                 (void *)(ULONG_PTR)slot[0], (void *)(ULONG_PTR)slot[1], slot );
+        }
+    }
 #endif
 
     mark = &vectored_exception_handlers;

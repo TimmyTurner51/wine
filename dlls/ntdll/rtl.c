@@ -1647,6 +1647,16 @@ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
  */
 void WINAPI RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, DWORD *family, DWORD *form)
 {
+    /* iOS-Madeira ml1305: this is one of only two functions forzahorizon6.exe
+     * imports from ntdll, and in every failing run it is never called. Report
+     * the call with its caller so "never reachable" and "never needed" stop
+     * being the same line in the log. */
+    {
+        static LONG df_n;
+        if (InterlockedIncrement( &df_n ) <= 8)
+            ERR( "[devfam] ml1305 call #%ld from %p\n", df_n, __builtin_return_address(0) );
+    }
+
     FIXME("%p %p %p: stub\n", version, family, form);
 
     if (version) *version = 0;
