@@ -3130,11 +3130,66 @@ static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
         ERR( "[dec-map] ctx+00.. %p %p %p %p %p %p\n",
              (void *)s[0], (void *)s[1], (void *)s[2], (void *)s[3],
              (void *)s[4], (void *)s[5] );
+        ERR( "[dec-map] ctx+30.. %p %p %p %p %p %p\n",
+             (void *)s[6], (void *)s[7], (void *)s[8], (void *)s[9],
+             (void *)s[10], (void *)s[11] );
+        /* ml1330: did the container ever carry anything?
+         *
+         * The decrypt walk at dir 3 is silent when it finds nothing, and so are
+         * the three reads that precede it, so "nothing decrypted" has two very
+         * different causes: an empty container, or a container whose dir 3 is
+         * empty. Two cells separate them, and .data starts zeroed, so a zero
+         * proves the corresponding read returned nothing:
+         *
+         *   image+0xab88550  KEY. Written only by lookup(obj, 2) (0x53cbf7e)
+         *                    and read back as the cipher key at 0x53cc2b8.
+         *   image+0xab88150  the 0x200-byte dir-4 copy (0x53cbfc7). Any
+         *                    non-zero qword means lookup(obj, 4) succeeded.
+         *
+         * If KEY is the recovered key the container was NOT empty, and what is
+         * left to explain is the dir-3 walk or the per-entry [+0x18] == ~[+0x20]
+         * check. If both are zero the container was empty before any of that,
+         * and the blob the loader scanned at [rbp+0x970] is what to look at. */
+        {
+            ULONG_PTR key = *(ULONG_PTR *)(dm_img + 0xab88550);
+            const ULONG_PTR *d4 = (const ULONG_PTR *)(dm_img + 0xab88150);
+            unsigned nz = 0, k;
+            const unsigned words = 0x200 / sizeof(ULONG_PTR);
+
+            for (k = 0; k < words; k++) if (d4[k]) nz++;
+            ERR( "[dec-map] container: KEY=%p%s dir4-copy %u/%u qwords non-zero\n",
+                 (void *)key,
+                 key == (ULONG_PTR)0xfdfd7759bd295b75ULL ? " (the recovered cipher key)" : "",
+                 nz, words );
+            ERR( "[dec-map] container verdict: %s\n",
+                 key ? "dir 2 answered -- the container was not empty, look at the dir-3 walk"
+                     : "dir 2 did not answer -- the container was empty, look at the scanned blob" );
+        }
+
         for (i = 0; i < 12; i++) s[i] = *(ULONG_PTR *)(dm_img + 0xab88590 + i * 8);
         ERR( "[dec-map] ctx+90.. %p %p %p %p %p %p %p %p %p %p %p %p\n",
              (void *)s[0], (void *)s[1], (void *)s[2], (void *)s[3], (void *)s[4],
              (void *)s[5], (void *)s[6], (void *)s[7], (void *)s[8], (void *)s[9],
              (void *)s[10], (void *)s[11] );
+        /* ml1306: which exit did the initialiser take?
+         *
+         * The constructor forzahorizon6.exe+0x53cadac has two ways out and they
+         * are indistinguishable from its results, because both leave the two
+         * function maps empty:
+         *   0x53cae1d  jne -> 0x53cd157   "already initialised", plain return
+         *   0x53cd12c  the FAILURE exit: copies a constant, calls something,
+         *              then stores r15b to image+0xab88148 and returns
+         * A single byte separates them. The arena base is already recorded at
+         * ctx+0x98, so the constructor definitely got past the allocation; this
+         * says whether it later gave up (flag set) or returned early instead
+         * (flag clear), which is the difference between "a check rejected us"
+         * and "nothing ever ran the real setup". */
+        ERR( "[dec-map] init-exit flag=%02x%s\n",
+             *(BYTE *)(dm_img + 0xab88148),
+             *(BYTE *)(dm_img + 0xab88148) ? " (FAILURE exit ran: a check inside the initialiser rejected us)"
+                                           : " (clear: the constructor returned via the early 'already initialised' gate)" );
+        /* and the arena base it recorded, to pair with the flag */
+        ERR( "[dec-map] arena base=%p\n", (void *)*(ULONG_PTR *)(dm_img + 0xab88598) );
     }
     __EXCEPT_PAGE_FAULT { ERR( "[dec-map] fault reading the context struct\n" ); }
     __ENDTRY
