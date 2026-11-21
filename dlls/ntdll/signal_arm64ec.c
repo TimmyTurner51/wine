@@ -2956,6 +2956,33 @@ static void ios_install_wow64_prepare_from_pe( BYTE *pe )
 static const ULONG_PTR dm_img = 0x140000000;
 static ULONG_PTR dm_obj, dm_root;
 
+/* A data fault is worth as much as an execute fault here. The exec AV at
+ * 0x70453D8887 is preceded by an ILL at image 0x1453D8884 whose data address
+ * 0xD4400000 is INVALID_ADDRESS (fault counter 151 vs 153), so the band address
+ * is the symptom and this is the cause. Ask what owns the address the guest
+ * tried to read: unmapped, reserved, or mapped at the wrong protection. */
+void arm64ec_probe_data_fault( ULONG_PTR addr )
+{
+    static LONG n;
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T len = 0;
+    NTSTATUS st;
+
+    if (InterlockedIncrement( &n ) > 8) return;
+
+    st = NtQueryVirtualMemory( NtCurrentProcess(), (void *)addr, MemoryBasicInformation,
+                               &mbi, sizeof(mbi), &len );
+    if (st)
+    {
+        ERR( "[data-fault] addr=%p VirtualQuery -> %08x\n", (void *)addr, (unsigned)st );
+        return;
+    }
+    ERR( "[data-fault] addr=%p base=%p size=%p allocbase=%p prot=%08x aprot=%08x state=%08x type=%08x off=%llx\n",
+         (void *)addr, mbi.BaseAddress, (void *)mbi.RegionSize, mbi.AllocationBase,
+         (unsigned)mbi.Protect, (unsigned)mbi.AllocationProtect, (unsigned)mbi.State,
+         (unsigned)mbi.Type, (unsigned long long)(addr - (ULONG_PTR)mbi.BaseAddress) );
+}
+
 /* What owns the page the AV names?
  *
  * The post-GLOBALROOT death is `AV EXEC of 0x70453D8887` on a page that is not
@@ -5229,6 +5256,49 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
 {
     context_arm_to_x64( get_arm64ec_cpu_area()->ContextAmd64, arm_ctx );
+    /* ml1314: the last hop we own before FEX starts simulating.
+     *
+     * fh6's anti-tamper VEH returns CONTINUE_EXECUTION with Pc = arena+0x20, the
+     * bounce preserves that Pc (ml944 measured it 12/12), and FEX then reports a
+     * guest RIP of 0x70453D8887 -- an address whose high dword 0x70 is the arena
+     * band and whose low dword is that of 0x1453D8887. Every hop upstream prints
+     * the correct value, so the conversion that maps Pc onto the AMD64 Rip is the
+     * first place a wrong one can appear. Print both sides of it: if arm Pc is
+     * right and the x64 Rip is wrong, context_arm_to_x64 is the defect and this
+     * is settled here; if both are right, the loss is inside pBeginSimulation
+     * (FEX) and the next probe moves there. */
+    {
+        /* ml1314: SELF-TARGETING, because a global cap is the wrong design when
+         * the event of interest is LATE. The first version capped at 12 and every
+         * one of those 12 was an early syscall bounce (armPc parked on
+         * invoke_arm64ec_syscall, 0x14E82D050 / 0x1797C9050), so the probe went
+         * blind exactly where it was aimed -- the same trap the ml188 note in
+         * this tree already records. The bounce of interest asks for a Pc in the
+         * guest/arena band, where fh6 resumes at <arena>+0x20; the syscall thunk
+         * is image code. So filter on the band and leave the cap high. */
+        static LONG ml1314_n;
+        if (arm_ctx->Pc >= 0x7000000000ULL && arm_ctx->Pc < 0x7c00000000ULL
+            && InterlockedIncrement( &ml1314_n ) <= 16)
+        {
+            ARM64EC_NT_CONTEXT *x64 = get_arm64ec_cpu_area()->ContextAmd64;
+            ERR( "[ec-hop] ml1314 #%ld armPc=%p -> x64Rip=%p (identical=%d) "
+                 "x64Rsp=%p armSp=%p\n",
+                 (long)ml1314_n, (void *)arm_ctx->Pc, (void *)(ULONG_PTR)x64->Pc,
+                 (int)((ULONG_PTR)x64->Pc == arm_ctx->Pc),
+                 (void *)(ULONG_PTR)x64->Sp, (void *)arm_ctx->Sp );
+        }
+        /* The corruption case, whatever band it lands in: if the conversion ever
+         * disagrees with its input, that is the defect and must never be
+         * filtered out by the band test above. */
+        else if ((ULONG_PTR)get_arm64ec_cpu_area()->ContextAmd64->Pc != arm_ctx->Pc)
+        {
+            static LONG ml1314_bad;
+            if (InterlockedIncrement( &ml1314_bad ) <= 16)
+                ERR( "[ec-hop] ml1314 MISMATCH armPc=%p -> x64Rip=%p\n",
+                     (void *)arm_ctx->Pc,
+                     (void *)(ULONG_PTR)get_arm64ec_cpu_area()->ContextAmd64->Pc );
+        }
+    }
     get_arm64ec_cpu_area()->InSimulation = 1;
     pBeginSimulation();
 }
