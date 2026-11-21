@@ -89,6 +89,18 @@ static inline GDI_HANDLE_ENTRY *handle_entry( HGDIOBJ handle )
     GDI_SHARED_MEMORY *gdi_shared = get_gdi_shared();
     unsigned int idx = LOWORD(handle);
 
+    /* No table yet: report "no such handle" rather than reading near the zero
+     * page. Measured on device (build 41, iPhone 17 Pro), before the PEB was
+     * ever welded:
+     *
+     *   gdi32.dll+0x335ac   ldrb w10,[x9,#0xe]   x9 = 0x2a0 -> addr 0x2ae
+     *   x9 = 0x1c * sizeof(GDI_HANDLE_ENTRY) + GdiSharedHandleTable(NULL)
+     *
+     * gdi32 validates handles on the CLIENT side, before any NtGdi call could
+     * reach win32u's own win32u_gdi_check_publish(), so this copy of the lookup
+     * needs the same guard as win32u's. */
+    if (!gdi_shared) return NULL;
+
     if (idx < GDI_MAX_HANDLE_COUNT && gdi_shared->Handles[idx].Type)
     {
         if (!HIWORD( handle ) || HIWORD( handle ) == gdi_shared->Handles[idx].Unique)

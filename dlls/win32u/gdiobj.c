@@ -203,6 +203,22 @@ static inline GDI_HANDLE_ENTRY *handle_entry( HGDIOBJ handle )
 {
     unsigned int idx = LOWORD(handle);
 
+    /* No table yet: answer "no such handle" instead of computing an address
+     * inside the zero page. Measured on device, build 43, one frame after the
+     * alloc_gdi_handle fault:
+     *
+     *   get_any_obj_ptr+0xa8   ldrb w9,[x8,#0xe]   x8 = 0x78 -> addr 0x86
+     *
+     * 0x78 is 5 * sizeof(GDI_HANDLE_ENTRY) with a NULL table, i.e. exactly this
+     * expression with gdi_shared == NULL. get_any_obj_ptr does call
+     * win32u_gdi_check_publish() first, so that fault also proves the lazy
+     * initialisation can FAIL (it needs a named section and the wineserver);
+     * a NULL check here is what makes that survivable rather than fatal.
+     *
+     * Every GDI handle lookup on this port goes through this function, so it is
+     * the one place worth defending. */
+    if (!gdi_shared) return NULL;
+
     if (idx < GDI_MAX_HANDLE_COUNT && gdi_shared->Handles[idx].Type)
     {
         if (!HIWORD( handle ) || HIWORD( handle ) == gdi_shared->Handles[idx].Unique)
@@ -707,6 +723,96 @@ static HFONT create_scaled_font( const LOGFONTW *deffont, unsigned int dpi )
 
 #ifdef WINE_IOS
 /***********************************************************************
+ *           win32u_ios_gdi_shared_table
+ *
+ * The session's GDI handle table address, or NULL before gdi_init() has run.
+ *
+ * Why this exists: one win32u.so serves every pseudo-process on iOS, so
+ * init_user() -- and therefore gdi_init() -- runs exactly ONCE per session
+ * (pthread_once, class.c). Only the PEB of whichever pseudo-process happened to
+ * load user32 first gets GdiSharedHandleTable; every later pseudo-process keeps
+ * the NULL a fresh PEB has.
+ *
+ * win32u_gdi_check_publish() compensates, but only from inside an NtGdi entry
+ * point. gdi32 validates handles CLIENT-side before it calls one: handle_entry()
+ * dereferences PEB->GdiSharedHandleTable directly (objects.c get_gdi_shared).
+ * Measured on device (FH6, iPhone 17 Pro, build 41): the first SelectObject in a
+ * session that had not yet initialised user32 read NULL and faulted reading
+ * index 0x1c of the table --
+ *   gdi32.dll+0x335ac  ldrb w10,[x9,#0xe]  x9=0x2a0  addr=0x2ae
+ *   [ec-fault-regs] ... peb=0x71ffff0000   (and no [gdi-shared] line at all,
+ *                                          so gdi_init had not run yet)
+ * and the process died with 0xC0000005.
+ *
+ * ntdll-unix holds this weakly (__attribute__((weak))) and welds the value into
+ * every PEB it creates, plus into a PEB whose first GDI use faults on the NULL,
+ * so the field is populated whether or not gdi_init has happened yet. Returning
+ * the live variable rather than a snapshot matters: after a weld that ran before
+ * gdi_init, the next weld picks up the real address.
+ */
+void *win32u_ios_gdi_shared_table(void)
+{
+    return gdi_shared;
+}
+
+/***********************************************************************
+ *           win32u_ios_gdi_ensure_table
+ *
+ * Same value, but initialises the session table when gdi_init() has not run yet.
+ *
+ * init_user() only fires from NtUserInitializeClientPfnArrays, i.e. when user32
+ * initialises, and the build-41 device log had no [gdi-shared] line at all -- so
+ * a process can reach gdi32's client-side handle validation with the table never
+ * having been created, not merely unpublished. Returning NULL there would leave
+ * the fault unrepairable, so the caller that has no better option (the fault
+ * handler's [gdi-weld] backstop, where the alternative is dying) may force it.
+ *
+ * Deliberately NOT used on the normal path: this touches the wineserver and takes
+ * the GDI lock, so it must not be called speculatively. Re-entrancy guarded
+ * because gdi_init() itself ends up back here through the stock-object setup.
+ */
+void *win32u_ios_gdi_ensure_table(void)
+{
+    static int busy;
+    static int told;
+
+    if (gdi_shared) return gdi_shared;
+    if (busy) return NULL;
+    busy = 1;
+    gdi_init();
+    busy = 0;
+
+    if (!gdi_shared)
+    {
+        /* gdi_init()'s preferred route is a NAMED SECTION, which needs the
+         * wineserver, and the launch host creates its first GDI object
+         * (get_desktop_window -> CreateBitmap) before that is reliably up --
+         * measured on device, build 43: the '[gdi-shared] session table' line
+         * appears only AFTER the alloc_gdi_handle faults. init_gdi_shared() has
+         * a private-allocation fallback, but nothing guarantees it ran here.
+         *
+         * So allocate a plain private table as the last resort. It is enough to
+         * allocate handles from, which is all the first GDI object needs; the
+         * 32-bit caveat does not apply, because a 32-bit pseudo-process that is
+         * the FIRST GDI user would have no guest view to map anyway and takes
+         * win32u_gdi_report_private() instead. Zero-filled by MEM_COMMIT, so
+         * every entry starts with Type 0 (free). */
+        SIZE_T size = sizeof(*gdi_shared);
+
+        if (!NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, 0, &size,
+                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+        {
+            next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
+            dprintf( 2, "[gdi-shared] private fallback table %p (%lu bytes) -- gdi_init's "
+                     "section route was not available yet\n", gdi_shared, (unsigned long)size );
+        }
+        else if (!told++)
+            ERR( "[gdi-shared] cannot create any handle table; GDI allocations will fail\n" );
+    }
+    return gdi_shared;
+}
+
+/***********************************************************************
  *           win32u_gdi_publish_shared
  *
  * iOS-Madeira: publish the session's GDI shared handle table into the CALLING
@@ -723,7 +829,27 @@ void win32u_gdi_publish_shared(void)
     DWORD pid;
     int i;
 
-    if (!gdi_shared) return;   /* gdi_init() has not run yet; it publishes too */
+    if (!gdi_shared)
+    {
+        /* This process reached a GDI entry point without ever running gdi_init()
+         * -- see the comment on win32u_ios_gdi_ensure_table(). Measured on device
+         * (build 41, second session of that build): NtGdiCreateBitmap ran before
+         * user32 had initialised, so gdi_shared AND next_unused were both NULL, and
+         * alloc_gdi_handle's `else if (next_unused < gdi_shared->Handles + MAX)`
+         * compared 0 against 0x180000, took `entry = next_unused++` and stored
+         * through a NULL entry:
+         *
+         *   alloc_gdi_handle+0x104  str x19,[x8]   x8 = 0   -> addr 0x0
+         *   bt[0] NtGdiCreateBitmap+0x174, bt[1] __wine_syscall_dispatcher+0xfc
+         *
+         * init_user() is not a prerequisite the syscall path can assume, so the
+         * check_publish() that every GDI entry already calls is where the lazily
+         * missing initialisation belongs. Re-entrancy is handled inside
+         * ensure_table(). */
+        win32u_ios_gdi_ensure_table();
+        if (!gdi_shared) return;
+        view = gdi_shared;
+    }
 
     if (!NtCurrentTeb()->WowTebOffset)
     {
@@ -1017,6 +1143,7 @@ static void dump_gdi_objects( void )
 
     TRACE( "%u objects:\n", GDI_MAX_HANDLE_COUNT );
 
+    if (!gdi_shared) return;
     pthread_mutex_lock( &gdi_lock );
     for (entry = gdi_shared->Handles; entry < next_unused; entry++)
     {
@@ -1047,10 +1174,48 @@ HGDIOBJ alloc_gdi_handle( struct gdi_obj_header *obj, DWORD type, const struct g
 
     pthread_mutex_lock( &gdi_lock );
 
+#ifdef WINE_IOS
+    /* Never store through a NULL entry. gdi_init() sets both gdi_shared and
+     * next_unused, but on this port it runs once per SESSION, from
+     * NtUserInitializeClientPfnArrays, so a pseudo-process can reach its first
+     * GDI object before that (the launch host does: get_desktop_window ->
+     * CreateBitmap). Measured on device, build 41 AND build 43:
+     *
+     *   alloc_gdi_handle+0x104   str x19,[x8]   x8 = 0 (next_unused)  addr = 0x0
+     *   bt[0] NtGdiCreateBitmap+0x174
+     *
+     * The old `else if (next_unused < gdi_shared->Handles + MAX)` was TRUE with
+     * next_unused == NULL, because NULL compares less than every real address,
+     * so it took `entry = next_unused++` and wrote through 0. `Handles` is at
+     * offset 0 in the struct, so not even the `gdi_shared->Handles` term
+     * dereferenced the NULL table -- nothing faulted until the store.
+     *
+     * Two fixes, both needed:
+     *   1. recover the cursor when the session table exists but this copy of
+     *      win32u never ran gdi_init's tail;
+     *   2. refuse the allocation when there is still no table, which turns an
+     *      unmapped write into the NULL return Windows gives for exhausted
+     *      handles. The caller then fails visibly instead of taking the process
+     *      down, and the retry in win32u_gdi_check_publish() (which does not
+     *      mark the PEB published when gdi_shared stayed NULL) can still
+     *      succeed on a later call once user32 has initialised. */
+    if (gdi_shared && !next_unused) next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
+
+    if (!gdi_shared)
+    {
+        static int told;
+        pthread_mutex_unlock( &gdi_lock );
+        if (!told++)
+            ERR( "no GDI handle table yet (gdi_init has not run in this session); "
+                 "refusing the allocation instead of writing through a NULL entry\n" );
+        return 0;
+    }
+#endif
+
     entry = next_free;
     if (entry)
         next_free = (GDI_HANDLE_ENTRY *)(UINT_PTR)entry->Object;
-    else if (next_unused < gdi_shared->Handles + GDI_MAX_HANDLE_COUNT)
+    else if (next_unused && next_unused < gdi_shared->Handles + GDI_MAX_HANDLE_COUNT)
         entry = next_unused++;
     else
     {

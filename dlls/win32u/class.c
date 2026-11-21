@@ -275,6 +275,16 @@ NTSTATUS WINAPI NtUserInitializeClientPfnArrays( const ntuser_client_func_ptr *c
     user32_module = user_module;
 
     pthread_once( &init_once, init_user );
+#ifdef WINE_IOS
+    /* Per-process, and in a normal thread context -- see the comment on
+     * win32u_ios_gdi_shared_table(): one win32u.so serves every pseudo-process,
+     * so init_user() runs only for the FIRST one, and gdi32 validates handles
+     * client-side before any NtGdi call could repair the field. Publishing here
+     * costs nothing when it is already done (the check compares a per-thread
+     * PEB pointer) and keeps the fault handler's forcing path out of the picture
+     * for every process that does load user32. */
+    win32u_gdi_check_publish();
+#endif
     return STATUS_SUCCESS;
 }
 

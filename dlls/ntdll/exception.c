@@ -443,6 +443,34 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
                      ret == EXCEPTION_CONTINUE_EXECUTION ? "CONTINUE_EXECUTION: decrypted, resuming" :
                      ret == EXCEPTION_CONTINUE_SEARCH ? "CONTINUE_SEARCH: declined" : "other",
                      (void *)context->Rip, (void *)context->Rsp );
+            /* ml1313: is the page the handler resumed in actually decrypted?
+             *
+             * fh6's handler returns CONTINUE_EXECUTION for an arena address 0x20
+             * into the page it just decrypted, and that page's first transfer of
+             * control lands in the reserved 0x704.. band. Either the decryptor
+             * wrote a stub that really does branch there, or the bytes the guest
+             * executes are not the bytes the decryptor wrote. The instructions
+             * themselves separate the two: a decrypted prologue starts with a
+             * recognisable sequence, stale/partial content does not. Dump the
+             * first 32 bytes at the resume address, after the handler has run. */
+            if (ret == EXCEPTION_CONTINUE_EXECUTION)
+            {
+                static LONG res_n;
+                if (InterlockedIncrement( &res_n ) <= 8)
+                {
+                    const unsigned int *w = (const unsigned int *)context->Rip;
+                    __TRY
+                    {
+                        ERR( "[veh-resume] ml1313 rip=%p %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             (void *)context->Rip, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7] );
+                    }
+                    __EXCEPT_PAGE_FAULT
+                    {
+                        ERR( "[veh-resume] ml1313 rip=%p unreadable\n", (void *)context->Rip );
+                    }
+                    __ENDTRY
+                }
+            }
             /* ml1308: did the handler insert anything before it declined? */
             {
                 static LONG dma_n;
