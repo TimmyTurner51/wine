@@ -3006,6 +3006,56 @@ void arm64ec_probe_av_region( ULONG_PTR rip )
                  (void *)imgva, mbi.BaseAddress, (void *)mbi.RegionSize,
                  (unsigned)mbi.Protect, (unsigned)mbi.Type );
     }
+
+    /* One address cannot say whether this is a standalone reservation the guest
+     * made or the uncommitted tail of the JIT pool's write view. The two have
+     * opposite fixes, so walk the band and print the chain: the region before
+     * the allocation base, the allocation itself, and what follows. If the
+     * faulting region is the tail of the alias, the regions below it are the
+     * committed part of the same write view; if it is an island, its neighbours
+     * say what hole the allocator put it in.
+     *
+     * 32 MB either side of the fault, capped, fault-guarded. */
+    {
+        ULONG_PTR a = (rip & ~(ULONG_PTR)0xfffff) - 0x2000000;
+        ULONG_PTR end = (rip & ~(ULONG_PTR)0xfffff) + 0x2000000;
+        unsigned shown = 0;
+
+        /* The rip MUST be on every line of this walk. It was not, and the first
+         * version could not be read: two faults in one session produce two
+         * walks, and without a rip there is no way to tell which faulting
+         * region a line belongs to, or that a "base" which disagrees with the
+         * query above is a different fault rather than a map that moved. */
+        ERR( "[av-map] for rip=%p from=%p to=%p\n", (void *)rip, (void *)a, (void *)end );
+        __TRY
+        {
+            while (a < end && shown < 40)
+            {
+                st = NtQueryVirtualMemory( NtCurrentProcess(), (void *)a, MemoryBasicInformation,
+                                           &mbi, sizeof(mbi), &len );
+                if (st)
+                {
+                    ERR( "[av-map] query %p -> %08x, stopping\n", (void *)a, (unsigned)st );
+                    break;
+                }
+                if (!mbi.RegionSize)
+                {
+                    ERR( "[av-map] zero-length region at %p, stopping\n", (void *)a );
+                    break;
+                }
+                ERR( "[av-map] %p+%08llx alloc=%p state=%08x prot=%08x aprot=%08x type=%08x%s\n",
+                     mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.AllocationBase,
+                     (unsigned)mbi.State, (unsigned)mbi.Protect, (unsigned)mbi.AllocationProtect,
+                     (unsigned)mbi.Type,
+                     (ULONG_PTR)mbi.BaseAddress <= rip &&
+                     rip < (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize ? "  <== FAULT" : "" );
+                a = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+                shown++;
+            }
+        }
+        __EXCEPT_PAGE_FAULT { ERR( "[av-map] walked off a hole\n" ); }
+        __ENDTRY
+    }
 }
 
 static void dm_walk( const char *which, ULONG_PTR cell, ULONG_PTR rip )
