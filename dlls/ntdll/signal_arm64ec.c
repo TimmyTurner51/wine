@@ -3008,10 +3008,27 @@ static void dm_walk( const char *which, ULONG_PTR cell, ULONG_PTR rip )
     }
 
     /* Count and list the smallest keys: an empty map and a populated one that
-     * simply lacks this RIP call for opposite fixes. */
+     * simply lacks this RIP call for opposite fixes.
+     *
+     * Descend to the leftmost REAL node. The descent above stops when it reaches
+     * the nil sentinel, and a tree whose root has no left child reaches that
+     * sentinel in one step -- so starting the listing from `node` printed nothing
+     * even when the root itself held a key. isnil=00 on the header with an empty
+     * key list is not a state that can exist, and that contradiction is what made
+     * "the protector registered only lower addresses" indistinguishable from "the
+     * probe reads the wrong field". Keep the last non-nil node instead.
+     */
     {
-        ULONG_PTR node = *(ULONG_PTR *)head, prev;
-        while (!*(BYTE *)(node + 0x19)) node = *(ULONG_PTR *)node;
+        ULONG_PTR node = *(ULONG_PTR *)head, prev = head;
+        while (!*(BYTE *)(node + 0x19)) { prev = node; node = *(ULONG_PTR *)node; }
+        node = prev;
+        if (!*(BYTE *)(head + 0x19))
+            ERR( "[dec-map] %s: root key=%p smallest key=%p\n", which,
+                 (void *)*(ULONG_PTR *)(head + 0x20),
+                 (void *)*(ULONG_PTR *)(node + 0x20) );
+        else
+            ERR( "[dec-map] %s: header is the nil sentinel -- the tree is empty\n",
+                 which );
         for (i = 0; i < 16 && !*(BYTE *)(node + 0x19); i++)
         {
             ERR( "[dec-map] %s: key[%u]=%p\n", which, i,
