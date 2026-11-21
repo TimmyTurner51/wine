@@ -3005,6 +3005,48 @@ static void dm_walk( const char *which, ULONG_PTR cell, ULONG_PTR rip )
         else
             ERR( "[dec-map] %s: RIP not registered; lower_bound key=%p\n",
                  which, (void *)*(ULONG_PTR *)(bound + 0x20) );
+
+        /* How far from the fault is the nearest registered key?
+         *
+         * "not registered" is only actionable once the distance is known. A map
+         * whose greatest key sits a few pages below the fault is a map of the
+         * same region that simply does not hold this address; a map whose
+         * greatest key is megabytes away is keyed by something else entirely, and
+         * the fix belongs in the probe, not in the guest. The first device run
+         * with the listing fixed showed root keys at 0x1453D530A (obj) and
+         * 0x14329B030 (root) with the faulting RIP at 0x1453D8884 -- adjacent
+         * enough to be the same code, which is a different conclusion from the
+         * "empty map" this probe was believed to describe for two days. */
+        {
+            ULONG_PTR n = *(ULONG_PTR *)head, maxkey = 0, t;
+            unsigned steps = 0;
+            while (!*(BYTE *)(n + 0x19) && steps++ < 64) { maxkey = *(ULONG_PTR *)(n + 0x20); n = *(ULONG_PTR *)(n + 0x10); }
+            ERR( "[dec-map] %s: max key=%p gap from RIP=%lld\n", which,
+                 (void *)maxkey, (long long)((LONG_PTR)rip - (LONG_PTR)maxkey) );
+
+            /* And the first few keys at or after lower_bound, which is where a
+             * missing entry would have been. */
+            t = (bound == cont) ? 0 : bound;
+            for (i = 0; t && i < 4; i++)
+            {
+                ERR( "[dec-map] %s: at/after[%u] key=%p delta=%lld\n", which, i,
+                     (void *)*(ULONG_PTR *)(t + 0x20),
+                     (long long)((LONG_PTR)*(ULONG_PTR *)(t + 0x20) - (LONG_PTR)rip) );
+                /* successor: right subtree's leftmost, else climb while right child */
+                if (!*(BYTE *)(*(ULONG_PTR *)(t + 0x10) + 0x19))
+                {
+                    t = *(ULONG_PTR *)(t + 0x10);
+                    while (!*(BYTE *)(*(ULONG_PTR *)t + 0x19)) t = *(ULONG_PTR *)t;
+                }
+                else
+                {
+                    ULONG_PTR prev2 = t;
+                    t = *(ULONG_PTR *)(t + 8);
+                    while (!*(BYTE *)(t + 0x19) && *(ULONG_PTR *)(t + 0x10) == prev2)
+                    { prev2 = t; t = *(ULONG_PTR *)(t + 8); }
+                }
+            }
+        }
     }
 
     /* Count and list the smallest keys: an empty map and a populated one that
