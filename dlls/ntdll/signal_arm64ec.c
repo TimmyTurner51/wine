@@ -2956,6 +2956,58 @@ static void ios_install_wow64_prepare_from_pe( BYTE *pe )
 static const ULONG_PTR dm_img = 0x140000000;
 static ULONG_PTR dm_obj, dm_root;
 
+/* What owns the page the AV names?
+ *
+ * The post-GLOBALROOT death is `AV EXEC of 0x70453D8887` on a page that is not
+ * executable. Arithmetic against the RVA was tried and produced a plausible base
+ * (0x7040000000) that is provably not the arena -- the container probe reports
+ * the arena at 0x70702E0000 -- and the address is not inside any [valloc] region
+ * the log lists either. So stop inferring the owner and ask the kernel, which
+ * knows: VirtualQuery returns the containing region's base, size, allocation
+ * base, protection, state and type for any address.
+ *
+ * The answer decides who is at fault. If Protect lacks PAGE_EXECUTE but the
+ * region was allocated for code, something in Madeira mapped it read/write and
+ * never re-protected it -- an ordinary platform-fidelity bug, in scope. If the
+ * region is a plain data allocation the guest chose to execute, that is the
+ * guest's own behaviour. */
+void arm64ec_probe_av_region( ULONG_PTR rip )
+{
+    static LONG n;
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T len = 0;
+    NTSTATUS st;
+
+    if (InterlockedIncrement( &n ) > 8) return;
+
+    st = NtQueryVirtualMemory( NtCurrentProcess(), (void *)rip, MemoryBasicInformation,
+                               &mbi, sizeof(mbi), &len );
+    if (st)
+    {
+        ERR( "[av-region] rip=%p VirtualQuery -> %08x\n", (void *)rip, (unsigned)st );
+        return;
+    }
+    ERR( "[av-region] rip=%p base=%p size=%p allocbase=%p prot=%08x allocprot=%08x "
+         "state=%08x type=%08x rip_off=%llx\n",
+         (void *)rip, mbi.BaseAddress, (void *)mbi.RegionSize, mbi.AllocationBase,
+         (unsigned)mbi.Protect, (unsigned)mbi.AllocationProtect,
+         (unsigned)mbi.State, (unsigned)mbi.Type,
+         (unsigned long long)(rip - (ULONG_PTR)mbi.BaseAddress) );
+
+    /* And the same RVA in the image the guest nominally runs from, so the two
+     * can be compared directly: if the image page is executable and this one is
+     * not, the fault is a permission problem on a copy, not missing code. */
+    {
+        ULONG_PTR imgva = dm_img + (rip & 0x0fffffff);
+        st = NtQueryVirtualMemory( NtCurrentProcess(), (void *)imgva, MemoryBasicInformation,
+                                   &mbi, sizeof(mbi), &len );
+        if (!st)
+            ERR( "[av-region] image-side %p base=%p size=%p prot=%08x type=%08x\n",
+                 (void *)imgva, mbi.BaseAddress, (void *)mbi.RegionSize,
+                 (unsigned)mbi.Protect, (unsigned)mbi.Type );
+    }
+}
+
 static void dm_walk( const char *which, ULONG_PTR cell, ULONG_PTR rip )
 {
     ULONG_PTR obj, cont, head;
@@ -3229,6 +3281,28 @@ void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip )
                                  (unsigned)(0xab80000 + c * 0x200), n,
                                  (unsigned)(0x200 / sizeof(ULONG_PTR)),
                                  (unsigned long long)chunk[0] );
+                            /* Which offsets are live? A descriptor table has a
+                             * recognisable shape -- a run of consecutive entries
+                             * -- so printing the offsets identifies it by content
+                             * rather than by a copied pointer. Without this the
+                             * scan can only say "something is here", which is
+                             * what left "is dir4 empty or misplaced" open. */
+                            if (n >= 2)
+                            {
+                                unsigned shown = 0, q;
+                                char buf[192];
+                                int len = 0;
+                                for (q = 0; q < 0x200 / sizeof(ULONG_PTR); q++)
+                                    if (chunk[q] && shown < 8)
+                                    {
+                                        len += snprintf( buf + len, sizeof(buf) - len, "+%03x=%llx ",
+                                                         q * 8, (unsigned long long)chunk[q] );
+                                        shown++;
+                                    }
+                                if (len > 0)
+                                    ERR( "[dec-map] dir4-scan:   %06x %s\n",
+                                         (unsigned)(0xab80000 + c * 0x200), buf );
+                            }
                             hits++;
                         }
                     }

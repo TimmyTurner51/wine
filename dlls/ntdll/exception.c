@@ -249,6 +249,9 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
 /* Defined in signal_arm64ec.c (EC copy only). Dumps the protection's Wine flag
  * and both RIP maps; see its comment for why the chain walker asks. */
 extern void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip );
+/* Defined in signal_arm64ec.c. VirtualQuery on the page an access violation
+ * names, so "who owns it and is it executable" is measured, not inferred. */
+extern void arm64ec_probe_av_region( ULONG_PTR rip );
 #endif
 
 /**********************************************************************
@@ -436,6 +439,11 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
         }
         if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
         {
+            /* ml1310: an execute fault on a page that is not executable is either
+             * our mapping being wrongly protected or the guest jumping where it
+             * has no business going. Only VirtualQuery distinguishes them. */
+            if (rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8)
+                arm64ec_probe_av_region( (ULONG_PTR)context->Rip );
             static LONG vehr_n;
             if (vehr_n < 60 && InterlockedIncrement( &vehr_n ) <= 60)
                 ERR( "[veh] handler %p returned %x Rsp=%p Rip=%p\n", func, (unsigned int)ret,
