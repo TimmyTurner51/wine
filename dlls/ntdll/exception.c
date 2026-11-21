@@ -99,6 +99,23 @@ static const char *debugstr_exception_code( DWORD code )
 }
 
 
+/* ml1290: the vectored-chain probes below report on the HANDLER CHAIN, not on
+ * the emulator, so they are enabled for every AArch64 build rather than only
+ * __arm64ec__.
+ *
+ * Why it matters. On device an x64 child does not run against the same ntdll
+ * copy as its session: the session loads the aarch64 ntdll, the child gets a
+ * private ARM64EC copy, and each loaded ntdll has its own
+ * vectored_exception_handlers list in its own .data. A registration made
+ * through the session's copy is therefore invisible to a report printed by the
+ * child's copy -- and vice versa. With the probes compiled only for
+ * __arm64ec__, "the protector never registered" and "it registered into the
+ * other ntdll" printed exactly the same thing: nothing. That ambiguity is the
+ * one these probes exist to remove. */
+#if defined(__arm64ec__) || defined(__aarch64__)
+#define MADEIRA_VEH_PROBE 1
+#endif
+
 static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG first,
                                                PVECTORED_EXCEPTION_HANDLER func )
 {
@@ -111,7 +128,7 @@ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG f
         RtlEnterCriticalSection( &vectored_handlers_section );
         if (first) InsertHeadList( handler_list, &handler->entry );
         else InsertTailList( handler_list, &handler->entry );
-#ifdef __arm64ec__
+#ifdef MADEIRA_VEH_PROBE
         /* iOS-Madeira ml1252: WHO registers an exception handler, and from where?
          *
          * [veh-chain] (ml1251) showed the chain holds exactly one handler when
@@ -152,10 +169,16 @@ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG f
                 RtlPcToFileHeader( func, &module );
                 if (module && !LdrFindEntryForAddress( module, &entry ) && entry)
                     name = &entry->BaseDllName;
-                ERR( "[veh-add] ml1254 #%ld func=%p module=%p %s order=%s\n", n, func,
+                ERR( "[veh-add] ml1254 #%ld func=%p module=%p %s order=%s via=%s\n", n, func,
                      module,
                      name && name->Buffer ? debugstr_wn( name->Buffer, name->Length / sizeof(WCHAR) ) : "?",
-                     first ? "first" : "last" );
+                     first ? "first" : "last",
+#ifdef __arm64ec__
+                     "EC"   /* the child's private ARM64EC ntdll */
+#else
+                     "A64"  /* the session's aarch64 ntdll */
+#endif
+                   );
             }
         }
 #endif
@@ -191,7 +214,7 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
             break;
         }
     }
-#ifdef __arm64ec__
+#ifdef MADEIRA_VEH_PROBE
     /* ml1252: a removal is what makes "registered then gone" look identical to
      * "never registered" in the chain. Name the one that declined the #UD, so a
      * vanishing decryptor is visible rather than inferred. ml1254 adds the
@@ -222,6 +245,12 @@ static ULONG remove_vectored_handler( LIST_ENTRY *handler_list, VECTORED_HANDLER
 }
 
 
+#ifdef __arm64ec__
+/* Defined in signal_arm64ec.c (EC copy only). Dumps the protection's Wine flag
+ * and both RIP maps; see its comment for why the chain walker asks. */
+extern void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip );
+#endif
+
 /**********************************************************************
  *           call_vectored_handlers
  *
@@ -240,7 +269,7 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 
     RtlEnterCriticalSection( &vectored_handlers_section );
 
-#ifdef __arm64ec__
+#ifdef MADEIRA_VEH_PROBE
     /* iOS-Madeira ml1251: IS THE PROTECTION'S DECRYPTOR IN THIS CHAIN AT ALL?
      *
      * A protected title can carry per-function encrypted prologues whose first
@@ -266,9 +295,15 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
         {
             unsigned int count = 0;
             PLIST_ENTRY scan;
-            ERR( "[veh-chain] ml1251 #%ld code=%08x addr=%p tid=%04x\n", ih_n,
+            ERR( "[veh-chain] ml1251 #%ld code=%08x addr=%p tid=%04x via=%s\n", ih_n,
                  (int)rec->ExceptionCode, rec->ExceptionAddress,
-                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+#ifdef __arm64ec__
+                 "EC"   /* this list belongs to the child's ARM64EC ntdll */
+#else
+                 "A64"  /* this list belongs to the session's aarch64 ntdll */
+#endif
+               );
             for (scan = vectored_exception_handlers.Flink; scan != &vectored_exception_handlers; scan = scan->Flink)
             {
                 VECTORED_HANDLER *v = CONTAINING_RECORD( scan, VECTORED_HANDLER, entry );
@@ -278,7 +313,13 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
             ERR( "[veh-chain] ml1251 %s (%u handler(s)); the frame-based walk runs next\n",
                  count ? "checking them in order" : "EMPTY -- nothing can decrypt a function here",
                  count );
-            if (!count) arm64ec_log_denuvo_export_hashes( "empty-veh" );
+            if (!count)
+            {
+#ifdef __arm64ec__
+                /* Defined in signal_arm64ec.c, so it exists only in the EC copy. */
+                arm64ec_log_denuvo_export_hashes( "empty-veh" );
+#endif
+            }
         }
     }
 
@@ -361,12 +402,24 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
          * 0xf8 an ARM64_NT_CONTEXT holds Lr, and at Rsp's 0x98 it holds X19). */
         CONTEXT veh_saved = *context;
 #endif
+        /* ml1308: the map/flag state the handler is about to look at, and what
+         * its own insert left behind if it did one. */
+        if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
+        {
+            static LONG dmp_n;
+            if (InterlockedIncrement( &dmp_n ) <= 8)
+                arm64ec_probe_denuvo_at_veh( "pre", (ULONG_PTR)context->Rip );
+        }
         ret = func( &except_ptrs );
 #ifdef __arm64ec__
         /* ml1251: what each vectored handler decided about the #UD. A
          * CONTINUE_EXECUTION here means the protection decrypted the function
          * and the frame-based walk never runs; CONTINUE_SEARCH means it saw the
-         * fault and passed, which is a verdict rather than a missing handler. */
+         * fault and passed, which is a verdict rather than a missing handler.
+         * Kept __arm64ec__-only (ml1290): the rest of this #ifdef is the ml418
+         * context-integrity repair, which reads Rip/Rbp/R12 and so cannot be
+         * built for the aarch64 ntdll. The registration and chain reports above
+         * carry the via=A64/EC tag that distinguishes the two copies. */
         if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
         {
             static LONG ihv_n;
@@ -374,6 +427,12 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
                 ERR( "[veh-chain] ml1251 handler %p -> %ld (%s)\n", func, (long)ret,
                      ret == EXCEPTION_CONTINUE_EXECUTION ? "CONTINUE_EXECUTION: decrypted, resuming" :
                      ret == EXCEPTION_CONTINUE_SEARCH ? "CONTINUE_SEARCH: declined" : "other" );
+            /* ml1308: did the handler insert anything before it declined? */
+            {
+                static LONG dma_n;
+                if (InterlockedIncrement( &dma_n ) <= 8)
+                    arm64ec_probe_denuvo_at_veh( "post", (ULONG_PTR)context->Rip );
+            }
         }
         if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
         {
@@ -717,7 +776,7 @@ ULONG WINAPI RtlRemoveVectoredContinueHandler( PVOID handler )
  */
 PVOID WINAPI DECLSPEC_HOTPATCH RtlAddVectoredExceptionHandler( ULONG first, PVECTORED_EXCEPTION_HANDLER func )
 {
-#ifdef __arm64ec__
+#ifdef MADEIRA_VEH_PROBE
     {
         static LONG enter_n;
         LONG n = InterlockedIncrement( &enter_n );

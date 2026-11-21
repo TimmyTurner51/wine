@@ -3088,6 +3088,77 @@ static void dm_summary( const char *which, ULONG_PTR cell, ULONG_PTR rip )
     __ENDTRY
 }
 
+/* iOS-Madeira ml1308: the dump above only runs from the Wow64PrepareForException
+ * path, and that pointer is NULL whenever the protector chooses the VEH instead
+ * of the ntdll-.data gadget. The 2026-11-21 run is exactly that case: the
+ * chain walker runs, the handler declines, and [dec-map] never printed because
+ * [ki-path] said "direct dispatch (patched=0 wow64=0)".
+ *
+ * So ask the same two questions from the chain walker, which is the path that
+ * does run:
+ *   - what does the protection's Wine flag say at the moment of the fault, and
+ *   - do the two RIP maps hold anything before and after the handler?
+ * A non-zero flag with an empty map means the handler's refusal is a verdict;
+ * an empty map with a zero flag means it is a timing/registration problem. Those
+ * call for opposite work, and nothing in the log has ever separated them on the
+ * VEH path. Read-only, bounded, fault-guarded -- callable from exception.c,
+ * which is built for both ntdll copies, hence the extern in that file. */
+void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip )
+{
+    ULONG_PTR flagptr = 0;
+
+    /* ml1309: the container question, in one line.
+     *
+     * The protector opens `<exe dir>\Fanatec.Devices.bin`, decrypts it into a
+     * buffer, and reads 32 `{?, offset, count}` descriptors at +0x300 with the
+     * payload at +0x308. `lookup()` returns FALSE -- indistinguishable from a
+     * missing file -- when a descriptor's count is zero, and the callers stay
+     * silent. Two of those lookups leave traces in .data:
+     *   lookup(obj,2) stores the cipher KEY at +0xab88550;
+     *   lookup(obj,4) memcpy's a 0x200-byte payload to +0xab88150.
+     * So KEY==0 means the container decrypted to nothing (or never opened) and
+     * the whole "empty registration map" story starts at the cipher, while a
+     * non-zero KEY means the container was fine and the defect is past it.
+     * Nothing else in the log separates those, and they need opposite fixes. */
+    if (*stage == 'p')
+    {
+        ULONG_PTR key = 0, iexit = 0, arena = 0, refs = 0, p0 = 0, p1 = 0;
+        unsigned i, nz = 0;
+        __TRY
+        {
+            key   = *(ULONG_PTR *)(dm_img + 0xab88550);
+            p0    = *(ULONG_PTR *)(dm_img + 0xab88150);
+            p1    = *(ULONG_PTR *)(dm_img + 0xab88158);
+            iexit = *(ULONG_PTR *)(dm_img + 0xab88148);
+            arena = *(ULONG_PTR *)(dm_img + 0xab88598);
+            refs  = *(ULONG_PTR *)(dm_img + 0xab885a8);
+            for (i = 0; i < 0x200; i += 8)
+                if (*(ULONG_PTR *)(dm_img + 0xab88150 + i)) nz++;
+        }
+        __EXCEPT_PAGE_FAULT { ERR( "[dec-map] container cells fault\n" ); }
+        __ENDTRY
+        ERR( "[dec-map] container KEY=%016llx dir4+0=%016llx +8=%016llx nonzero=%u/64 "
+             "init-exit=%llx arena=%p refs=%llu\n",
+             (unsigned long long)key, (unsigned long long)p0, (unsigned long long)p1,
+             nz, (unsigned long long)iexit, (void *)arena, (unsigned long long)refs );
+    }
+
+    __TRY
+    {
+        flagptr = *(ULONG_PTR *)(dm_img + 0xab88560);
+        ERR( "[dec-map] %s wine-flag ptr=%p value=%02x\n", stage, (void *)flagptr,
+             flagptr ? *(BYTE *)flagptr : 0xff );
+    }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] %s wine-flag fault\n", stage ); }
+    __ENDTRY
+    __TRY { dm_walk( "obj",  dm_img + 0xab885b8, rip ); }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] %s obj walk fault\n", stage ); }
+    __ENDTRY
+    __TRY { dm_walk( "root", dm_img + 0xab885c0, rip ); }
+    __EXCEPT_PAGE_FAULT { ERR( "[dec-map] %s root walk fault\n", stage ); }
+    __ENDTRY
+}
+
 static void ios_probe_denuvo_map( EXCEPTION_RECORD *rec, AMD64_CONTEXT *ctx )
 {
     ULONG_PTR rip = (ULONG_PTR)ctx->Rip;
