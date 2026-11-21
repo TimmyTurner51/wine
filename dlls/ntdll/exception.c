@@ -252,6 +252,9 @@ extern void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip );
 /* Defined in signal_arm64ec.c. VirtualQuery on the page an access violation
  * names, so "who owns it and is it executable" is measured, not inferred. */
 extern void arm64ec_probe_av_region( ULONG_PTR rip );
+/* Same file. What owns the address a data fault names: the exec AV in FH6
+ * follows a faulting read, so the read is the thing to describe. */
+extern void arm64ec_probe_data_fault( ULONG_PTR addr );
 #endif
 
 /**********************************************************************
@@ -427,9 +430,19 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
         {
             static LONG ihv_n;
             if (InterlockedIncrement( &ihv_n ) <= 16)
-                ERR( "[veh-chain] ml1251 handler %p -> %ld (%s)\n", func, (long)ret,
+                /* ml1312: the resume address, measured instead of inferred.
+                 *
+                 * fh6 resumes at 0x70453D8887 when the handler was asked for
+                 * 0x1453D8887, a delta of exactly 0x6f00000000 -- a pure
+                 * high-dword change, which no arena base can produce. Printing
+                 * Rip here says whether CONTINUE_EXECUTION already published the
+                 * banded value (the handler's own return context) or whether the
+                 * full image address survives this call and is lost later, on
+                 * the EC bounce. One line separates the two candidates. */
+                ERR( "[veh-chain] ml1312 handler %p -> %ld (%s) Rip=%p Rsp=%p\n", func, (long)ret,
                      ret == EXCEPTION_CONTINUE_EXECUTION ? "CONTINUE_EXECUTION: decrypted, resuming" :
-                     ret == EXCEPTION_CONTINUE_SEARCH ? "CONTINUE_SEARCH: declined" : "other" );
+                     ret == EXCEPTION_CONTINUE_SEARCH ? "CONTINUE_SEARCH: declined" : "other",
+                     (void *)context->Rip, (void *)context->Rsp );
             /* ml1308: did the handler insert anything before it declined? */
             {
                 static LONG dma_n;
@@ -444,6 +457,10 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
              * has no business going. Only VirtualQuery distinguishes them. */
             if (rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8)
                 arm64ec_probe_av_region( (ULONG_PTR)context->Rip );
+            /* ExceptionInformation[0] is 0 for a read and 1 for a write; probe
+             * the target address for those, it is the cause, not the symptom. */
+            if (rec->NumberParameters >= 2 && rec->ExceptionInformation[0] != 8)
+                arm64ec_probe_data_fault( (ULONG_PTR)rec->ExceptionInformation[1] );
             static LONG vehr_n;
             if (vehr_n < 60 && InterlockedIncrement( &vehr_n ) <= 60)
                 ERR( "[veh] handler %p returned %x Rsp=%p Rip=%p\n", func, (unsigned int)ret,
