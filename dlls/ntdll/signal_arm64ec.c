@@ -3196,6 +3196,50 @@ void arm64ec_probe_denuvo_at_veh( const char *stage, ULONG_PTR rip )
         }
         __EXCEPT_PAGE_FAULT { ERR( "[dec-map] container cells fault\n" ); }
         __ENDTRY
+
+        /* Where did dir 4 actually land?
+         *
+         * `lookup(obj,4)` is supposed to memcpy 0x200 bytes to +0xab88150, and
+         * that cell reads all zero while the KEY cell beside it (+0xab88550,
+         * same lookup, same container) is populated. Two explanations: dir 4 was
+         * never decrypted, or it was written somewhere else than the cell this
+         * probe reads. A single-cell read cannot tell those apart, and they need
+         * opposite work, so sweep the whole .data window around both cells and
+         * report every non-empty 0x200 block. If a 0x200 blob appears at some
+         * other offset, the probe's cell is wrong; if the only populated blocks
+         * are the ones already known, dir 4 really is empty.
+         *
+         * 128 blocks of 0x200 over 64 KB, once per session, fault-guarded. */
+        {
+            static LONG scan_n;
+            if (InterlockedIncrement( &scan_n ) == 1 )
+            {
+                int hits = 0;
+                unsigned c;
+                __TRY
+                {
+                    for (c = 0; c < 0x10000 / 0x200 && hits < 24; c++)
+                    {
+                        const ULONG_PTR *chunk = (const ULONG_PTR *)(dm_img + 0xab80000 + c * 0x200);
+                        unsigned n = 0, k;
+                        for (k = 0; k < 0x200 / sizeof(ULONG_PTR); k++) if (chunk[k]) n++;
+                        if (n)
+                        {
+                            ERR( "[dec-map] dir4-scan: image+%06x %u/%u qwords, first=%016llx\n",
+                                 (unsigned)(0xab80000 + c * 0x200), n,
+                                 (unsigned)(0x200 / sizeof(ULONG_PTR)),
+                                 (unsigned long long)chunk[0] );
+                            hits++;
+                        }
+                    }
+                }
+                __EXCEPT_PAGE_FAULT { ERR( "[dec-map] dir4-scan fault\n" ); }
+                __ENDTRY
+                ERR( "[dec-map] dir4-scan: %d non-empty 0x200 blocks in image+0xab80000..0xab90000 "
+                     "(known cells: dir4=0xab88150, KEY=0xab88550)\n", hits );
+            }
+        }
+
         ERR( "[dec-map] container KEY=%016llx dir4+0=%016llx +8=%016llx nonzero=%u/64 "
              "init-exit=%llx arena=%p refs=%llu\n",
              (unsigned long long)key, (unsigned long long)p0, (unsigned long long)p1,
