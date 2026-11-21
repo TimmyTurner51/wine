@@ -200,6 +200,18 @@ NTSTATUS WINAPI RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos_path, U
         memcpy( ntpath->Buffer, dos_path, ntpath->MaximumLength );
         ntpath->Buffer[1] = '?';  /* change \\?\ to \??\ */
         ntpath->Buffer[2] = '?';
+        /* madeira: the same alias the \\.\ form handles below, reached through
+         * the \\?\ form instead (\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN
+         * is how Windows itself writes these). "\??\GLOBALROOT" names no device,
+         * so leaving it in place fails with STATUS_BAD_DEVICE_TYPE; the remainder
+         * after GLOBALROOT is already a complete NT path. */
+        if (!wcsnicmp( ntpath->Buffer + 4, L"GLOBALROOT", 10 ) &&
+            (!ntpath->Buffer[14] || ntpath->Buffer[14] == '\\'))
+        {
+            memmove( ntpath->Buffer, ntpath->Buffer + 14,
+                     (wcslen( ntpath->Buffer + 14 ) + 1) * sizeof(WCHAR) );
+            ntpath->Length = wcslen( ntpath->Buffer ) * sizeof(WCHAR);
+        }
         if (file_part)
         {
             if ((ptr = wcsrchr( ntpath->Buffer, '\\' )) && ptr[1]) *file_part = ptr + 1;
@@ -269,7 +281,34 @@ NTSTATUS WINAPI RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos_path, U
         wcscat(ntpath->Buffer, L"UNC\\");
         break;
     case RtlPathTypeLocalDevice: /* \\.\foo */
-        offset = 4;
+        /* madeira: \\.\GLOBALROOT is the NT namespace root, not a device.
+         *
+         * The generic local-device rule below prefixes \??\ and appends
+         * everything after "\\.\", so \\.\GLOBALROOT\??\C:\dir\file became
+         * \??\GLOBALROOT\??\C:\dir\file -- a path whose *device* is named
+         * "GLOBALROOT". Nothing answers to that, so NtCreateFile failed with
+         * STATUS_BAD_DEVICE_TYPE (0xc00000cb). Windows resolves the prefix to
+         * the root instead, so the remainder is already a complete NT path and
+         * must be used as-is.
+         *
+         * This is not a corner case for Forza Horizon 6: its protection opens
+         * both Fanatec.Devices.bin (the decrypt container) and its own image
+         * through exactly this form, and on 2026-11-21 a device run with
+         * trace+file showed both failing here and nothing else:
+         *
+         *   get_nt_and_unix_names L"\\??\\GLOBALROOT\\??\\C:\\...\\Fanatec.Devices.bin" -> c00000cb
+         *   get_nt_and_unix_names L"??\\GLOBALROOT\\??\\C:\\...\\forzahorizon6.exe"     -> c00000cb
+         *
+         * With the container unreadable f1 published no directory table, so the
+         * registered #UD handler had no registration to find and declined --
+         * the whole "decryption is refused" chain started three functions away
+         * from here. */
+        if (!wcsnicmp( ptr + 4, L"GLOBALROOT", 10 ) && (!ptr[14] || ptr[14] == '\\'))
+        {
+            offset = 14;                    /* skip "\\.\GLOBALROOT" */
+            ntpath->Buffer[0] = '\0';       /* append the NT path unchanged */
+        }
+        else offset = 4;
         break;
     default:
         offset = 0;
