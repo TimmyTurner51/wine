@@ -112,6 +112,11 @@ static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG f
         if (first) InsertHeadList( handler_list, &handler->entry );
         else InsertTailList( handler_list, &handler->entry );
         RtlLeaveCriticalSection( &vectored_handlers_section );
+        /* ml2123: who registers a handler, and in which module, so a decline can be
+         * attributed without guessing. Only the exception chain (not the continue
+         * chain) is interesting for a #UD decryptor. */
+        if (handler_list == &vectored_exception_handlers)
+            ERR( "[veh-add] func=%p first=%lu\n", func, (unsigned long)first );
     }
     return handler;
 }
@@ -178,12 +183,17 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
          * signal_arm64ec.c. Vectored handlers are guest x64 code running under
          * the emulator with a pointer to the live dispatch context; log Rsp
          * around each call to catch the corruptor in the act. AV-only, capped. */
-        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION ||
+            rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)   /* ml2123: the #UD case was invisible */
         {
             static LONG veh_n;
             if (veh_n < 60 && InterlockedIncrement( &veh_n ) <= 60)
-                ERR( "[veh] calling handler %p ctx=%p Rsp=%p Rip=%p\n", func, context,
-                     (void *)(ULONG_PTR)context->Rsp, (void *)(ULONG_PTR)context->Rip );
+                ERR( "[veh] calling handler %p code=%lx addr=%p nparams=%lu info0=%p info1=%p ctx=%p Rsp=%p Rip=%p\n",
+                     func, (unsigned long)rec->ExceptionCode, rec->ExceptionAddress,
+                     (unsigned long)rec->NumberParameters,
+                     (void *)(ULONG_PTR)rec->ExceptionInformation[0],
+                     (void *)(ULONG_PTR)rec->ExceptionInformation[1],
+                     context, (void *)(ULONG_PTR)context->Rsp, (void *)(ULONG_PTR)context->Rip );
         }
 #endif
 #ifdef __arm64ec__
@@ -209,11 +219,13 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 #endif
         ret = func( &except_ptrs );
 #ifdef __arm64ec__
-        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION ||
+            rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION)
         {
             static LONG vehr_n;
             if (vehr_n < 60 && InterlockedIncrement( &vehr_n ) <= 60)
-                ERR( "[veh] handler %p returned %x Rsp=%p Rip=%p\n", func, (unsigned int)ret,
+                ERR( "[veh] handler %p RETURNED %x code=%lx addr=%p Rsp=%p Rip=%p\n", func,
+                     (unsigned int)ret, (unsigned long)rec->ExceptionCode, rec->ExceptionAddress,
                      (void *)(ULONG_PTR)context->Rsp, (void *)(ULONG_PTR)context->Rip );
         }
         if (ret != EXCEPTION_CONTINUE_EXECUTION &&
