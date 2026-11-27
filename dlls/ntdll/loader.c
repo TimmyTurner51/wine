@@ -4413,6 +4413,7 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
             while (bn && bn[k] && k < sizeof(tag) - 1) { tag[k] = (char)bn[k]; k++; }
             tag[k] = 0;
             iat_life_sweep( tag );   /* ml701 [iat-life] stage 2 */
+            madeira_x64_fastpath_late();  /* ml1329: ucrtbase's memcpy/memset stubs once it is loaded */
         }
 #endif
     }

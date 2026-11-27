@@ -138,13 +138,110 @@ static const BYTE tls_get_x64[] =
 };
 #define TLS_GET_SLOT 0x23
 
+/* ml1329: SRW lock fast paths (Wine's protocol, sync.c: low 16 bits =
+ * exclusive_waiters, bit 0 = held exclusive; high 16 bits = owners).
+ * RtlInitializeSRWLock: zero the word. */
+static const BYTE srw_init_x64[] =
+{
+    0x48,0xc7,0x01,0x00,0x00,0x00,0x00,  /* mov qword [rcx], 0 */
+    0xc3,                                /* ret */
+};
+
+/* RtlAcquireSRWLockExclusive, rcx = lock. owners == 0 -> claim:
+ * owners = 1 and set the held-exclusive bit (the EC path's +2/-2 waiter
+ * bookkeeping cancels out on the uncontended grab). Anything else -> the
+ * EC function, which publishes a waiter and parks. */
+static const BYTE srw_acquire_excl_x64[] =
+{
+    0x8b,0x01,                            /* mov eax, [rcx] */
+    0xa9,0x00,0x00,0xff,0xff,             /* test eax, 0xffff0000  owners? */
+    0x75,0x0f,                            /* jnz slow */
+    0x89,0xc2,                            /* mov edx, eax */
+    0x81,0xca,0x01,0x00,0x01,0x00,        /* or edx, 0x00010001    owners=1 | held-exclusive */
+    0xf0,0x0f,0xb1,0x11,                  /* lock cmpxchg [rcx], edx */
+    0x75,0x01,                            /* jnz slow */
+    0xc3,                                 /* ret */
+    0xff,0x25,0x00,0x00,0x00,0x00,        /* slow: jmp [rip] */
+    0,0,0,0,0,0,0,0,
+};
+#define SRW_ACQ_X_SLOT 30
+
+/* RtlAcquireSRWLockShared: no exclusive waiter and not held exclusive
+ * (low 16 bits zero) -> owners++. */
+static const BYTE srw_acquire_shared_x64[] =
+{
+    0x8b,0x01,                            /* mov eax, [rcx] */
+    0xa9,0xff,0xff,0x00,0x00,             /* test eax, 0xffff      any exclusive? */
+    0x75,0x0f,                            /* jnz slow */
+    0x89,0xc2,                            /* mov edx, eax */
+    0x81,0xc2,0x00,0x00,0x01,0x00,        /* add edx, 0x00010000   owners++ */
+    0xf0,0x0f,0xb1,0x11,                  /* lock cmpxchg [rcx], edx */
+    0x75,0x01,                            /* jnz slow */
+    0xc3,                                 /* ret */
+    0xff,0x25,0x00,0x00,0x00,0x00,        /* slow: jmp [rip] */
+    0,0,0,0,0,0,0,0,
+};
+#define SRW_ACQ_S_SLOT 30
+
+/* ml1329: ucrtbase memcpy/memset. The EC round trip (~100 cycles of glue)
+ * costs more than the copy for the small sizes games call at thousands of
+ * calls a second; `rep movsb/stosb` stays inside the JIT. >= 4 KiB goes to
+ * the native vectorised copy. rdi/rsi are non-volatile in the x64 ABI. */
+static const BYTE mem_memcpy_x64[] =
+{
+    0x48,0x89,0xc8,                       /* mov rax, rcx          return dst */
+    0x49,0x81,0xf8,0x00,0x10,0x00,0x00,   /* cmp r8, 4096 */
+    0x73,0x10,                            /* jae slow */
+    0x57,                                 /* push rdi */
+    0x56,                                 /* push rsi */
+    0x48,0x89,0xcf,                       /* mov rdi, rcx */
+    0x48,0x89,0xd6,                       /* mov rsi, rdx */
+    0x4c,0x89,0xc1,                       /* mov rcx, r8 */
+    0xf3,0xa4,                            /* rep movsb */
+    0x5e,                                 /* pop rsi */
+    0x5f,                                 /* pop rdi */
+    0xc3,                                 /* ret */
+    0xff,0x25,0x00,0x00,0x00,0x00,        /* slow: jmp [rip] */
+    0,0,0,0,0,0,0,0,
+};
+#define MEMCPY_SLOT 34
+
+static const BYTE mem_memset_x64[] =
+{
+    0x49,0x89,0xc9,                       /* mov r9, rcx           return dst (al is used by stosb) */
+    0x49,0x81,0xf8,0x00,0x10,0x00,0x00,   /* cmp r8, 4096 */
+    0x73,0x10,                            /* jae slow */
+    0x88,0xd0,                            /* mov al, dl */
+    0x57,                                 /* push rdi */
+    0x48,0x89,0xcf,                       /* mov rdi, rcx */
+    0x4c,0x89,0xc1,                       /* mov rcx, r8 */
+    0xf3,0xaa,                            /* rep stosb */
+    0x5f,                                 /* pop rdi */
+    0x4c,0x89,0xc8,                       /* mov rax, r9 */
+    0xc3,                                 /* ret */
+    0xff,0x25,0x00,0x00,0x00,0x00,        /* slow: jmp [rip] */
+    0,0,0,0,0,0,0,0,
+};
+#define MEMSET_SLOT 34
+
 /* Byte counts checked against an assembler listing (clang -c, llvm-objdump). */
 C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x64) );
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
 C_ASSERT( sizeof(cs_tryenter_x64) == 0x3f );
 C_ASSERT( sizeof(tls_get_x64) == 0x2b && TLS_GET_SLOT + 8 == sizeof(tls_get_x64) );
+C_ASSERT( sizeof(srw_init_x64) == 8 );
+C_ASSERT( sizeof(srw_acquire_excl_x64) == 38 && SRW_ACQ_X_SLOT + 8 == sizeof(srw_acquire_excl_x64) );
+C_ASSERT( sizeof(srw_acquire_shared_x64) == 38 && SRW_ACQ_S_SLOT + 8 == sizeof(srw_acquire_shared_x64) );
+C_ASSERT( sizeof(mem_memcpy_x64) == 42 && MEMCPY_SLOT + 8 == sizeof(mem_memcpy_x64) );
+C_ASSERT( sizeof(mem_memset_x64) == 42 && MEMSET_SLOT + 8 == sizeof(mem_memset_x64) );
 
-/* Read once at startup. Unset means `dflt`; "1" on, anything else off. */
+/* Read once at startup. Unset means `dflt`; "1" on, anything else off.
+ * ml1329: the query status is kept for the install's diagnostic line, and a
+ * failed query falls back to scanning the PEB environment block directly (the
+ * iOS cfg sets the variable in the app's environ before wine boots; if the
+ * ntdll environment lookup ever misses it the scan still sees it). */
+static NTSTATUS flag_last_status;
+
 static BOOL flag( const WCHAR *name, BOOL dflt )
 {
     UNICODE_STRING nm, val;
@@ -152,8 +249,50 @@ static BOOL flag( const WCHAR *name, BOOL dflt )
 
     RtlInitUnicodeString( &nm, name );
     val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
-    if (RtlQueryEnvironmentVariable_U( NULL, &nm, &val )) return dflt;
-    return val.Length && buf[0] == '1';
+    flag_last_status = RtlQueryEnvironmentVariable_U( NULL, &nm, &val );
+    if (!flag_last_status) return val.Length && buf[0] == '1';
+    {
+        RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+        const WCHAR *p = params->Environment, *end;
+        size_t namelen = 0;
+
+        if (!p) return dflt;
+        end = p + params->EnvironmentSize / sizeof(WCHAR);
+        while (name[namelen]) namelen++;
+        while (p < end && *p)
+        {
+            const WCHAR *eq = p;
+            while (eq < end && *eq && *eq != '=') eq++;
+            if (eq < end && *eq == '=' && (SIZE_T)(eq - p) == namelen)
+            {
+                size_t i;
+                for (i = 0; i < namelen; i++)
+                {
+                    WCHAR a = name[i], b = p[i];
+                    if (a >= 'a' && a <= 'z') a -= 32;
+                    if (b >= 'a' && b <= 'z') b -= 32;
+                    if (a != b) break;
+                }
+                if (i == namelen) return eq[1] == '1';
+            }
+            while (p < end && *p) p++;
+            p++;
+        }
+    }
+    return dflt;
+}
+
+/* ml1329: unfiltered output (ERR() lines are dropped by the channel filters),
+ * so one run tells us exactly where the installer bails. */
+static void fp_bang( const char *prefix, unsigned long v )
+{
+    char buf[160];
+    unsigned int n = 0, i = 0;
+    while (prefix[i] && n < sizeof(buf) - 12) buf[n++] = prefix[i++];
+    for (i = 0; i < 8; i++) buf[n++] = "0123456789ABCDEF"[(v >> (28 - i * 4)) & 0xf];
+    buf[n++] = '\n';
+    buf[n] = 0;
+    __wine_dbg_output( buf );
 }
 
 static BOOL x64_fp_in_section( HMODULE module, const void *p, const char *name )
@@ -200,6 +339,7 @@ static BYTE *x64_fp_find_ffs( HMODULE module, const char *name, void **ec_target
             rva < (const BYTE *)exp - (const BYTE *)module + size)
         {
             ERR( "[cs-x64] %s is a forwarder, not patched\n", name );
+            fp_bang( "[cs-x64] ml1329 bail: forwarder, rva=", rva );
             return NULL;
         }
         ffs = (BYTE *)module + rva;
@@ -207,6 +347,7 @@ static BYTE *x64_fp_find_ffs( HMODULE module, const char *name, void **ec_target
         {
             ERR( "[cs-x64] %s at %p is not the linker's x64 entry (%02x %02x %02x %02x %02x %02x): "
                  "already hooked? not patched\n", name, ffs, ffs[0], ffs[1], ffs[2], ffs[3], ffs[4], ffs[5] );
+            fp_bang( "[cs-x64] ml1329 bail: not the linker FFS, head=", ffs[0] | (ffs[1] << 8) | (ffs[2] << 16) );
             return NULL;
         }
         memcpy( &rel, ffs + 10, sizeof(rel) );
@@ -214,6 +355,7 @@ static BYTE *x64_fp_find_ffs( HMODULE module, const char *name, void **ec_target
         if (!x64_fp_in_section( module, *ec_target, ".text" ))
         {
             ERR( "[cs-x64] %s: FFS target %p is not in .text, not patched\n", name, *ec_target );
+            fp_bang( "[cs-x64] ml1329 bail: FFS target not in .text, rva=", rva );
             return NULL;
         }
         return ffs;
@@ -249,6 +391,10 @@ static void x64_fp_fill_slot( BYTE *stub, unsigned int slot, void *target )
     memcpy( stub + slot, &target, sizeof(target) );
 }
 
+/* ml1329: ucrtbase's memcpy/memset stubs install when ucrtbase loads (see below). */
+static BOOL mem_want;
+static void madeira_x64_fastpath_late(void);
+
 static void madeira_x64_fastpath_install(void)
 {
     /* x64 fast path for EnterCriticalSection/LeaveCriticalSection/TryEnterCriticalSection.
@@ -256,18 +402,31 @@ static void madeira_x64_fastpath_install(void)
      * released inside the x64 JIT code instead of a round trip into native ntdll (~100 cycles each,
      * millions of calls a second in Dark Souls III); contention still goes to Wine's code. Read when a 64-bit program starts. */
     BOOL cs = flag( L"MADEIRA_CS_X64", false );
+    NTSTATUS cs_status = flag_last_status;
     /* x64 fast path for TlsGetValue (kernelbase). Default off (experimental). 1: a TLS
      * index below 64 is read in the x64 JIT code, without a round trip into native code. Read when a 64-bit program starts. */
     BOOL tls = flag( L"MADEIRA_TLS_X64", false );
+    NTSTATUS tls_status = flag_last_status;
+    /* ml1329: x64 fast paths for the SRW lock acquires (uncontended grab inside the JIT;
+     * releases keep Wine's code because the wake runs natively) and for ucrtbase's
+     * memcpy/memset (inline below 4 KiB). Default off. */
+    BOOL srw = flag( L"MADEIRA_SRW_X64", false );
+    mem_want = flag( L"MADEIRA_MEM_X64", false );
     BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
     void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
+    BYTE *srw_init_ffs = NULL, *srw_ax_ffs = NULL, *srw_as_ffs = NULL;
+    void *srw_ax_ec = NULL, *srw_as_ec = NULL;
     BYTE *page = NULL;
     SIZE_T size = 0x1000;
     ULONG old;
     HMODULE ntdll = NULL, kernelbase = NULL, kernel32 = NULL;
     UNICODE_STRING us;
 
-    if (!cs && !tls) return;
+    fp_bang( "[cs-x64] ml1329 install: cs query=", (unsigned long)cs_status );
+    fp_bang( "[cs-x64] ml1329 install: tls query=", (unsigned long)tls_status );
+    fp_bang( "[cs-x64] ml1329 install: cs/tls flags=", (cs ? 1 : 0) | ((tls ? 2 : 0)) );
+    fp_bang( "[cs-x64] ml1329 install: srw/mem flags=", (srw ? 1 : 0) | ((mem_want ? 2 : 0)) );
+    if (!cs && !tls && !srw && !mem_want) return;
 
     RtlInitUnicodeString( &us, L"ntdll.dll" );
     LdrGetDllHandle( NULL, 0, &us, &ntdll );
@@ -282,6 +441,8 @@ static void madeira_x64_fastpath_install(void)
         {
             ERR( "[cs-x64] v1 not installed: enter=%p leave=%p try=%p unwait=%p\n",
                  enter_ffs, leave_ffs, try_ffs, unwait_ffs );
+            fp_bang( "[cs-x64] ml1329 bail: find_ffs incomplete, mask=",
+                     (enter_ffs ? 1 : 0) | (leave_ffs ? 2 : 0) | (try_ffs ? 4 : 0) | (unwait_ffs ? 8 : 0) );
             cs = FALSE;
         }
     }
@@ -292,15 +453,31 @@ static void madeira_x64_fastpath_install(void)
         if (!(tls_ffs = x64_fp_find_ffs( kernelbase, "TlsGetValue", &tls_ec )))
         {
             ERR( "[tls-x64] v1 not installed: kernelbase=%p\n", kernelbase );
+            fp_bang( "[cs-x64] ml1329 bail: kernelbase TlsGetValue, base=", (unsigned long)(ULONG_PTR)kernelbase );
             tls = FALSE;
         }
     }
-    if (!cs && !tls) return;
+    if (srw)
+    {
+        void *srw_init_ec = NULL;
+        srw_init_ffs = x64_fp_find_ffs( ntdll, "RtlInitializeSRWLock", &srw_init_ec );
+        srw_ax_ffs   = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockExclusive", &srw_ax_ec );
+        srw_as_ffs   = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockShared", &srw_as_ec );
+        if (!srw_init_ffs || !srw_ax_ffs || !srw_as_ffs)
+        {
+            ERR( "[cs-x64] srw not installed: init=%p ax=%p as=%p\n", srw_init_ffs, srw_ax_ffs, srw_as_ffs );
+            fp_bang( "[cs-x64] ml1329 bail: srw find incomplete, mask=",
+                     (srw_init_ffs ? 1 : 0) | (srw_ax_ffs ? 2 : 0) | (srw_as_ffs ? 4 : 0) );
+            srw = FALSE;
+        }
+    }
+    if (!cs && !tls && !srw) { madeira_x64_fastpath_late(); return; }
 
     if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&page, 0, &size,
                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
     {
         ERR( "[cs-x64] v1 not installed: no memory for the stubs\n" );
+        fp_bang( "[cs-x64] ml1329 bail: no memory for stubs, flags=", (cs ? 1 : 0) | (tls ? 2 : 0) );
         return;
     }
     memset( page, 0xcc, size );
@@ -312,6 +489,11 @@ static void madeira_x64_fastpath_install(void)
     memcpy( page + 0x100, cs_tryenter_x64, sizeof(cs_tryenter_x64) );
     memcpy( page + 0x180, tls_get_x64, sizeof(tls_get_x64) );
     x64_fp_fill_slot( page + 0x180, TLS_GET_SLOT, tls_ec );
+    memcpy( page + 0x200, srw_init_x64, sizeof(srw_init_x64) );
+    memcpy( page + 0x280, srw_acquire_excl_x64, sizeof(srw_acquire_excl_x64) );
+    x64_fp_fill_slot( page + 0x280, SRW_ACQ_X_SLOT, srw_ax_ec );
+    memcpy( page + 0x300, srw_acquire_shared_x64, sizeof(srw_acquire_shared_x64) );
+    x64_fp_fill_slot( page + 0x300, SRW_ACQ_S_SLOT, srw_as_ec );
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
     NtFlushInstructionCache( GetCurrentProcess(), page, size );
 
@@ -325,6 +507,7 @@ static void madeira_x64_fastpath_install(void)
         ERR( "[cs-x64] v1 %s enter=%p->%p leave=%p->%p try=%p->%p (ec %p %p %p unwait %p) stubs=%p\n",
              ok ? "installed" : "PARTIAL", enter_ffs, page, leave_ffs, page + 0x80, try_ffs, page + 0x100,
              enter_ec, leave_ec, try_ec, unwait_ec, page );
+        fp_bang( "[cs-x64] ml1329 cs stubs ", ok ? 1 : 0 );
     }
     if (tls)
     {
@@ -346,5 +529,67 @@ static void madeira_x64_fastpath_install(void)
         ERR( "[tls-x64] v1 %s TlsGetValue=%p->%p (ec %p); kernel32 thunk -> %p (%s)\n",
              ok ? "installed" : "FAILED", tls_ffs, page + 0x180, tls_ec, k32_thunk_target,
              k32_thunk_target == tls_ffs ? "covered" : "NOT covered: kernel32 callers keep the EC round trip" );
+        fp_bang( "[cs-x64] ml1329 tls stub ", (ok ? 1 : 0) | (k32_thunk_target == tls_ffs ? 2 : 0) );
+    }
+    if (srw)
+    {
+        BOOL ok = x64_fp_redirect( srw_ax_ffs, page + 0x280 ) &&
+                  x64_fp_redirect( srw_as_ffs, page + 0x300 ) &&
+                  x64_fp_redirect( srw_init_ffs, page + 0x200 );
+        ERR( "[cs-x64] srw %s init=%p->%p ax=%p->%p as=%p->%p\n", ok ? "installed" : "PARTIAL",
+             srw_init_ffs, page + 0x200, srw_ax_ffs, page + 0x280, srw_as_ffs, page + 0x300 );
+        fp_bang( "[cs-x64] ml1329 srw stubs ", ok ? 1 : 0 );
+    }
+    madeira_x64_fastpath_late();
+}
+
+/* ml1329: ucrtbase loads with the game's imports, after this file's init-time
+ * install. Called from LdrLoadDll until it can install the memcpy/memset stubs.
+ * Patching the FFS after x64 code has run is still safe: FEX's SMC checks
+ * (FEX_SMCCHECKS=full) invalidate any translated copy of the old bytes. */
+static void madeira_x64_fastpath_late(void)
+{
+    static BOOL done;
+    HMODULE ucrtbase = NULL;
+    UNICODE_STRING us;
+    BYTE *memcpy_ffs = NULL, *memset_ffs = NULL;
+    void *memcpy_ec = NULL, *memset_ec = NULL;
+    BYTE *page = NULL;
+    SIZE_T size = 0x1000;
+    ULONG old;
+
+    if (done || !mem_want) return;
+    RtlInitUnicodeString( &us, L"ucrtbase.dll" );
+    LdrGetDllHandle( NULL, 0, &us, &ucrtbase );
+    if (!ucrtbase) return;
+    done = TRUE;
+
+    memcpy_ffs = x64_fp_find_ffs( ucrtbase, "memcpy", &memcpy_ec );
+    memset_ffs = x64_fp_find_ffs( ucrtbase, "memset", &memset_ec );
+    if (!memcpy_ffs || !memset_ffs)
+    {
+        ERR( "[cs-x64] mem not installed: memcpy=%p memset=%p\n", memcpy_ffs, memset_ffs );
+        fp_bang( "[cs-x64] ml1329 bail: mem find incomplete, mask=",
+                 (memcpy_ffs ? 1 : 0) | (memset_ffs ? 2 : 0) );
+        return;
+    }
+    if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&page, 0, &size,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+    {
+        fp_bang( "[cs-x64] ml1329 bail: no memory for mem stubs, x=", 0 );
+        return;
+    }
+    memcpy( page + 0x000, mem_memcpy_x64, sizeof(mem_memcpy_x64) );
+    x64_fp_fill_slot( page + 0x000, MEMCPY_SLOT, memcpy_ec );
+    memcpy( page + 0x080, mem_memset_x64, sizeof(mem_memset_x64) );
+    x64_fp_fill_slot( page + 0x080, MEMSET_SLOT, memset_ec );
+    NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
+    NtFlushInstructionCache( GetCurrentProcess(), page, size );
+    {
+        BOOL ok = x64_fp_redirect( memcpy_ffs, page + 0x000 ) &&
+                  x64_fp_redirect( memset_ffs, page + 0x080 );
+        ERR( "[cs-x64] mem %s memcpy=%p->%p memset=%p->%p\n", ok ? "installed" : "PARTIAL",
+             memcpy_ffs, page, memset_ffs, page + 0x80 );
+        fp_bang( "[cs-x64] ml1329 mem stubs ", ok ? 1 : 0 );
     }
 }
