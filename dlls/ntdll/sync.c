@@ -841,15 +841,7 @@ DWORD WINAPI RtlRunOnceExecuteOnce( RTL_RUN_ONCE *once, PRTL_RUN_ONCE_INIT_FN fu
 struct srw_lock
 {
     /* bit 0 - if the lock is held exclusive. bit 1..14 - number of exclusive
-     * waiters (two per waiter). bit 15 (ml1329) - shared waiters may be parked.
-     *
-     * Shared waiters park with no trace in the lock word, which used to force
-     * every release to run a wake-all "just in case" (a native wake round trip
-     * per release, ~440k/s in FH6's load bursts). The marker makes the wake
-     * conditional: RtlAcquireSRWLockShared sets it before parking, and the
-     * release that performs the wake-all drops it. Invariant: marker set <=>
-     * shared waiters may be parked, so a release that sees it clear and no
-     * exclusive waiter can skip its wake entirely. */
+     * waiters (two per waiter). */
     short exclusive_waiters;
 
     /* Number of owners.
@@ -866,8 +858,6 @@ struct srw_lock
     unsigned short owners;
 };
 C_ASSERT( sizeof(struct srw_lock) == 4 );
-#define SRW_SHARED_WAITERS 0x8000   /* ml1329: in exclusive_waiters, see above */
-#define SRW_EXCL_WAIT_MASK 0x7ffe   /* ml1329: the per-waiter count (bit 0 is held-exclusive) */
 
 /***********************************************************************
  *              RtlInitializeSRWLock (NTDLL.@)
@@ -1034,10 +1024,6 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
             else
             {
                 wait = TRUE;
-                /* ml1329: publish the parked-shared-waiter marker before
-                 * sleeping, so the release that wakes us is the one that
-                 * clears it (and an uncontended release can skip its wake). */
-                new.s.exclusive_waiters |= SRW_SHARED_WAITERS;
             }
         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
@@ -1067,18 +1053,12 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
 
         new.s.owners = 0;
         new.s.exclusive_waiters &= ~1;
-        /* ml1329: with no exclusive waiter left, this release's wake-all is
-         * what releases any parked shared waiter, so drop their marker with
-         * it (atomically) - that lets the wake itself be conditional. */
-        if (!(new.s.exclusive_waiters & SRW_EXCL_WAIT_MASK))
-            new.s.exclusive_waiters = 0;
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 1 );
-    if (new.s.exclusive_waiters & SRW_EXCL_WAIT_MASK)
+    if (new.s.exclusive_waiters)
         RtlWakeAddressSingle( &u.s->owners );
-    else if (old.s.exclusive_waiters & SRW_SHARED_WAITERS)
-        /* ml1329: unconditional before; no parked waiter means no wake at all */
+    else
         RtlWakeAddressAll( u.s );
 }
 
@@ -1102,9 +1082,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 3 );
-    /* ml1329: an exclusive waiter publishes itself (+2) before parking, so
-     * with the count clear there is nobody to wake. */
-    if (!new.s.owners && (new.s.exclusive_waiters & SRW_EXCL_WAIT_MASK))
+    if (!new.s.owners)
         RtlWakeAddressSingle( &u.s->owners );
 }
 

@@ -143,8 +143,8 @@ static const BYTE tls_get_x64[] =
  * RtlInitializeSRWLock: zero the word. */
 static const BYTE srw_init_x64[] =
 {
-    0x48,0xc7,0x01,0x00,0x00,0x00,0x00,  /* mov qword [rcx], 0 */
-    0xc3,                                /* ret */
+    0xc7,0x01,0x00,0x00,0x00,0x00,  /* mov dword [rcx], 0   (the lock word is 4 bytes) */
+    0xc3,                           /* ret */
 };
 
 /* RtlAcquireSRWLockExclusive, rcx = lock. owners == 0 -> claim:
@@ -183,57 +183,59 @@ static const BYTE srw_acquire_shared_x64[] =
 };
 #define SRW_ACQ_S_SLOT 30
 
-/* ml1329 - release stubs: mirror sync.c's conditional-wake protocol (the
- * shared-waiter marker lives in bit 15 of the exclusive-waiter field), so an
- * uncontended release retires entirely inside x64: no wake, no thunk. */
+/* ml1329 - release stubs: inline the uncontended release CAS and mirror
+ * sync.c's wake rules exactly (exclusive: waiters -> wake single at &owners,
+ * else wake all; shared: owners==0 -> wake single at &owners). The cmpxchg
+ * compare register is EAX and must hold the load value - the first version
+ * clobbered/unset it, and the accidental compare-match wrote stale lock words
+ * (observed: owner-less "held" words stranding every waiter). Keep EAX = old
+ * until the CAS retires. */
 static const BYTE srw_release_excl_x64[] =
 {
-    0x8b,0x01,                            /* mov eax, [rcx]        eax = old */
-    0x41,0x89,0xc0,                       /* mov r8d, eax          r8d = old (marker test) */
-    0x89,0xc2,                            /* mov edx, eax */
-    0x81,0xe2,0xfe,0xff,0xfe,0xff,        /* and edx, 0xfffefffe   owners=0, held=0 */
-    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       old exclusive-waiter count */
-    0x75,0x06,                            /* jnz 27                count -> keep the marker */
-    0x81,0xe2,0xff,0x7f,0xff,0xff,        /* and edx, 0xffff7fff   count==0 -> drop marker with this CAS */
-    0xf0,0x0f,0xb1,0x11,              /* 27: lock cmpxchg [rcx], edx */
-    0x75,0x24,                            /* jnz 69                CAS failed -> slow (state intact) */
-    0x89,0xd0,                            /* mov eax, edx */
-    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       new count */
-    0x75,0x0f,                            /* jnz 58                exclusive waiter -> wake single */
-    0x41,0xf7,0xc0,0x00,0x80,0x00,0x00,   /* test r8d, 0x8000      shared waiters parked? */
-    0x74,0x10,                            /* jz 68                 nobody parked -> ret (the win) */
-    0xff,0x25,0x11,0x00,0x00,0x00,    /* 52: jmp [rip+0x11]    -> 75 wake all */
-    0x48,0x83,0xc1,0x02,              /* 58: add rcx, 2        &owners */
-    0xff,0x25,0x0f,0x00,0x00,0x00,    /* 62: jmp [rip+0x0f]    -> 83 wake single */
-    0xc3,                             /* 68: ret */
-    0xff,0x25,0x10,0x00,0x00,0x00,    /* 69: jmp [rip+0x10]    -> 91 slow */
-    /* 75 */ 0,0,0,0,0,0,0,0,
-    /* 83 */ 0,0,0,0,0,0,0,0,
-    /* 91 */ 0,0,0,0,0,0,0,0,
+    0x8b,0x01,                            /*  0: mov eax, [rcx]        eax = old (cmpxchg compare) */
+    0x89,0xc2,                            /*  2: mov edx, eax */
+    0x81,0xe2,0xfe,0xff,0xfe,0xff,        /*  4: and edx, 0xfffefffe   new: owners=0, held=0 */
+    0xf0,0x0f,0xb1,0x11,                  /* 10: lock cmpxchg [rcx], edx */
+    0x75,0x1a,                            /* 14: jnz 46                CAS failed -> slow (state intact) */
+    0xf7,0xc2,0xfe,0xff,0x00,0x00,        /* 16: test edx, 0xfffe      exclusive waiters left? */
+    0x74,0x0c,                            /* 22: jz 36                 none -> wake all */
+    0x48,0x83,0xc1,0x02,                  /* 24: add rcx, 2            &owners */
+    0xff,0x25,0x16,0x00,0x00,0x00,        /* 28: jmp [rip+0x16]        -> 56 wake single */
+    0x90,0x90,                            /* 34 */
+    0xff,0x25,0x16,0x00,0x00,0x00,        /* 36: jmp [rip+0x16]        -> 64 wake all */
+    0x90,0x90,0x90,0x90,                  /* 42 */
+    0xff,0x25,0x1c,0x00,0x00,0x00,        /* 46: jmp [rip+0x1c]        -> 80 slow */
+    0x90,0x90,0x90,0x90,                  /* 52 */
+    /* 56 */ 0,0,0,0,0,0,0,0,
+    /* 64 */ 0,0,0,0,0,0,0,0,
+    /* 72 */ 0,0,0,0,0,0,0,0,
+    /* 80 */ 0,0,0,0,0,0,0,0,
 };
-#define SRW_RELX_WA_SLOT   75
-#define SRW_RELX_WS_SLOT   83
-#define SRW_RELX_SLOW_SLOT 91
+#define SRW_RELX_WS_SLOT   56
+#define SRW_RELX_WA_SLOT   64
+#define SRW_RELX_SLOW_SLOT 80
 
 static const BYTE srw_release_shared_x64[] =
 {
-    0x8b,0x11,                            /* mov edx, [rcx]        old */
-    0x81,0xea,0x00,0x00,0x01,0x00,        /* sub edx, 0x10000      owners-- */
-    0xf0,0x0f,0xb1,0x11,                  /* lock cmpxchg [rcx], edx */
-    0x75,0x18,                            /* jnz 38                CAS failed -> slow */
-    0xf7,0xc2,0x00,0x00,0xff,0xff,        /* test edx, 0xffff0000  new owners? */
-    0x75,0x16,                            /* jnz 44                owners remain -> ret */
-    0x89,0xd0,                            /* mov eax, edx */
-    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       exclusive waiters? */
-    0x74,0x0c,                            /* jz 44                 nobody parked -> ret (the win) */
-    0xff,0x25,0x07,0x00,0x00,0x00,    /* 32: jmp [rip+0x07]    -> 45 wake single */
-    0xff,0x25,0x09,0x00,0x00,0x00,    /* 38: jmp [rip+0x09]    -> 53 slow */
-    0xc3,                             /* 44: ret */
-    /* 45 */ 0,0,0,0,0,0,0,0,
-    /* 53 */ 0,0,0,0,0,0,0,0,
+    0x8b,0x01,                            /*  0: mov eax, [rcx]        eax = old (cmpxchg compare) */
+    0x89,0xc2,                            /*  2: mov edx, eax */
+    0x81,0xea,0x00,0x00,0x01,0x00,        /*  4: sub edx, 0x10000      owners-- */
+    0xf0,0x0f,0xb1,0x11,                  /* 10: lock cmpxchg [rcx], edx */
+    0x75,0x16,                            /* 14: jnz 42                CAS failed -> slow */
+    0xf7,0xc2,0x00,0x00,0xff,0xff,        /* 16: test edx, 0xffff0000  owners remain? */
+    0x75,0x1a,                            /* 22: jnz 50                yes -> ret */
+    0x48,0x83,0xc1,0x02,                  /* 24: add rcx, 2            &owners */
+    0xff,0x25,0x16,0x00,0x00,0x00,        /* 28: jmp [rip+0x16]        -> 56 wake single */
+    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90, /* 34 */
+    0xff,0x25,0x10,0x00,0x00,0x00,        /* 42: jmp [rip+0x10]        -> 64 slow */
+    0x90,0x90,                            /* 48 */
+    0xc3,                                 /* 50: ret */
+    0x90,0x90,0x90,0x90,0x90,             /* 51 */
+    /* 56 */ 0,0,0,0,0,0,0,0,
+    /* 64 */ 0,0,0,0,0,0,0,0,
 };
-#define SRW_RELS_WS_SLOT   45
-#define SRW_RELS_SLOW_SLOT 53
+#define SRW_RELS_WS_SLOT   56
+#define SRW_RELS_SLOW_SLOT 64
 
 /* ml1329: ucrtbase memcpy/memset. The EC round trip (~100 cycles of glue)
  * costs more than the copy for the small sizes games call at thousands of
@@ -281,16 +283,15 @@ C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
 C_ASSERT( sizeof(cs_tryenter_x64) == 0x3f );
 C_ASSERT( sizeof(tls_get_x64) == 0x2b && TLS_GET_SLOT + 8 == sizeof(tls_get_x64) );
-C_ASSERT( sizeof(srw_init_x64) == 8 );
+C_ASSERT( sizeof(srw_init_x64) == 7 );
 C_ASSERT( sizeof(srw_acquire_excl_x64) == 38 && SRW_ACQ_X_SLOT + 8 == sizeof(srw_acquire_excl_x64) );
 C_ASSERT( sizeof(srw_acquire_shared_x64) == 38 && SRW_ACQ_S_SLOT + 8 == sizeof(srw_acquire_shared_x64) );
 C_ASSERT( sizeof(mem_memcpy_x64) == 42 && MEMCPY_SLOT + 8 == sizeof(mem_memcpy_x64) );
 C_ASSERT( sizeof(mem_memset_x64) == 42 && MEMSET_SLOT + 8 == sizeof(mem_memset_x64) );
-C_ASSERT( sizeof(srw_release_excl_x64) == 99 &&
-          SRW_RELX_WA_SLOT + 8 == SRW_RELX_WS_SLOT &&
-          SRW_RELX_WS_SLOT + 8 == SRW_RELX_SLOW_SLOT &&
+C_ASSERT( sizeof(srw_release_excl_x64) == 88 &&
+          SRW_RELX_WS_SLOT + 8 == SRW_RELX_WA_SLOT &&
           SRW_RELX_SLOW_SLOT + 8 == sizeof(srw_release_excl_x64) );
-C_ASSERT( sizeof(srw_release_shared_x64) == 61 &&
+C_ASSERT( sizeof(srw_release_shared_x64) == 72 &&
           SRW_RELS_WS_SLOT + 8 == SRW_RELS_SLOW_SLOT &&
           SRW_RELS_SLOW_SLOT + 8 == sizeof(srw_release_shared_x64) );
 
