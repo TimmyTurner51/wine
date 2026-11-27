@@ -635,3 +635,13 @@ HRESULT WINAPI GetAcceptLanguagesW(WCHAR *langbuf, DWORD *buflen)
     *buflen = 0;
     return E_NOT_SUFFICIENT_BUFFER;
 }
+
+/***********************************************************************
+ *           GetIntegratedDisplaySize (kernelbase.@)
+ */
+HRESULT WINAPI GetIntegratedDisplaySize(double *size_in_inches)
+{
+    FIXME("(%p) stub\n", size_in_inches);
+    if (!size_in_inches) return E_INVALIDARG;
+    return E_FAIL;
+}

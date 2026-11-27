@@ -1388,12 +1388,27 @@ HRESULT WINAPI TaskDialogIndirect(const TASKDIALOGCONFIG *taskconfig, int *butto
     if (!taskconfig || taskconfig->cbSize != sizeof(TASKDIALOGCONFIG))
         return E_INVALIDARG;
 
+    ERR("[taskdialog] title=%s main=%s content=%s common_btns=%#x cButtons=%u\n",
+        IS_INTRESOURCE(taskconfig->pszWindowTitle) ? "<res>" : debugstr_w(taskconfig->pszWindowTitle),
+        IS_INTRESOURCE(taskconfig->pszMainInstruction) ? "<res>" : debugstr_w(taskconfig->pszMainInstruction),
+        IS_INTRESOURCE(taskconfig->pszContent) ? "<res>" : debugstr_w(taskconfig->pszContent),
+        (unsigned)taskconfig->dwCommonButtons, (unsigned)taskconfig->cButtons);
+    if (taskconfig->pButtons)
+    {
+        UINT bi;
+        for (bi = 0; bi < taskconfig->cButtons && bi < 8; bi++)
+            ERR("[taskdialog]   btn[%u] id=%d text=%s\n", bi, taskconfig->pButtons[bi].nButtonID,
+                IS_INTRESOURCE(taskconfig->pButtons[bi].pszButtonText) ? "<res>" : debugstr_w(taskconfig->pButtons[bi].pszButtonText));
+    }
+
     dialog_info.taskconfig = taskconfig;
 
     template = create_taskdialog_template(taskconfig);
     ret = (short)DialogBoxIndirectParamW(taskconfig->hInstance, template, taskconfig->hwndParent,
             taskdialog_proc, (LPARAM)&dialog_info);
     Free(template);
+
+    ERR("[taskdialog] -> ret=%d\n", ret);
 
     if (button) *button = ret;
     if (radio_button) *radio_button = dialog_info.selected_radio_id;

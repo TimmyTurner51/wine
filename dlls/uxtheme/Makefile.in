@@ -1,8 +1,7 @@
 EXTRADEFS = -D_UXTHEME_
 MODULE    = uxtheme.dll
 IMPORTLIB = uxtheme
-IMPORTS   = user32 gdi32 advapi32
-DELAYIMPORTS = msimg32
+IMPORTS   = user32 gdi32 advapi32 msimg32
 
 VER_FILEDESCRIPTION_STR = "Wine uxtheme"
 

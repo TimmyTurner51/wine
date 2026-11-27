@@ -4435,7 +4435,8 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
         voltage = 11400;
 
     prop = CFDictionaryGetValue( source, CFSTR(kIOPSMaxCapacityKey) );
-    CFNumberGetValue( prop, kCFNumberIntType, &value );
+    value = 0;
+    if (prop) CFNumberGetValue( prop, kCFNumberIntType, &value );
     bs->MaxCapacity = value * voltage;
     /* Apple uses "estimated time < 10:00" and "22%" for these, but we'll follow
      * Windows for now (5% and 33%). */
@@ -4443,7 +4444,8 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     bs->DefaultAlert2 = bs->MaxCapacity / 3;
 
     prop = CFDictionaryGetValue( source, CFSTR(kIOPSCurrentCapacityKey) );
-    CFNumberGetValue( prop, kCFNumberIntType, &value );
+    value = 0;
+    if (prop) CFNumberGetValue( prop, kCFNumberIntType, &value );
     bs->RemainingCapacity = value * voltage;
 
     prop = CFDictionaryGetValue( source, CFSTR(kIOPSCurrentKey) );

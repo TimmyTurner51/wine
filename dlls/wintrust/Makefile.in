@@ -1,7 +1,6 @@
 MODULE    = wintrust.dll
 IMPORTLIB = wintrust
-IMPORTS   = crypt32 user32 advapi32
-DELAYIMPORTS = cryptui imagehlp
+IMPORTS   = crypt32 user32 advapi32 cryptui imagehlp
 
 VER_PRODUCTVERSION = 6,1,7601,23769
 

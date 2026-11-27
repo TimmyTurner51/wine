@@ -1,9 +1,8 @@
 EXTRADEFS = -DD3DX11_SDK_VERSION=43
 MODULE = d3dx11_43.dll
 IMPORTLIB = d3dx11
-IMPORTS   = d3dcompiler gdi32 ole32 user32
+IMPORTS   = d3dcompiler gdi32 ole32 user32 windowscodecs
 PARENTSRC = ../d3dx9_36
-DELAYIMPORTS = windowscodecs
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 

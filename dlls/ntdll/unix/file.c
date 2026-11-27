@@ -2715,7 +2715,7 @@ static LONGLONG get_free_bytes_for_important_data(int fd)
     if (!(path = malloc( MAXPATHLEN ))) goto done;
     if (fcntl( fd, F_GETPATH, path ) == -1) goto done;
     if (!(url = CFURLCreateFromFileSystemRepresentation( NULL, (UInt8 *)path, strlen(path), false ))) goto done;
-    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL )) goto done;
+    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL ) || !num) goto done;
     CFNumberGetValue( num, kCFNumberLongLongType, &space );
 
 done:
@@ -3949,16 +3949,32 @@ failed:
 static inline int get_dos_prefix_len( const UNICODE_STRING *name )
 {
     static const WCHAR dosdev_prefixW[] = {'\\','D','o','s','D','e','v','i','c','e','s','\\'};
+    static const WCHAR global_prefixW[] = {'\\','G','L','O','B','A','L','?','?','\\'};
+    static const WCHAR globalrootW[] = {'G','L','O','B','A','L','R','O','O','T','\\'};
+    const WCHAR *buf = name->Buffer;
+    int len = name->Length / sizeof(WCHAR);
+    int pos = 0;
 
-    if (name->Length >= sizeof(nt_prefixW) &&
-        !memcmp( name->Buffer, nt_prefixW, sizeof(nt_prefixW) ))
-        return ARRAY_SIZE( nt_prefixW );
+    for (;;)
+    {
+        if (len - pos >= (int)ARRAY_SIZE( nt_prefixW ) &&
+            !memcmp( buf + pos, nt_prefixW, sizeof(nt_prefixW) ))
+            pos += ARRAY_SIZE( nt_prefixW );
+        else if (len - pos >= (int)ARRAY_SIZE( dosdev_prefixW ) &&
+                 !wcsnicmp( buf + pos, dosdev_prefixW, ARRAY_SIZE( dosdev_prefixW )))
+            pos += ARRAY_SIZE( dosdev_prefixW );
+        else if (len - pos >= (int)ARRAY_SIZE( global_prefixW ) &&
+                 !wcsnicmp( buf + pos, global_prefixW, ARRAY_SIZE( global_prefixW )))
+            pos += ARRAY_SIZE( global_prefixW );
+        else
+            return 0;
 
-    if (name->Length >= sizeof(dosdev_prefixW) &&
-        !wcsnicmp( name->Buffer, dosdev_prefixW, ARRAY_SIZE( dosdev_prefixW )))
-        return ARRAY_SIZE( dosdev_prefixW );
-
-    return 0;
+        if (len - pos >= (int)ARRAY_SIZE( globalrootW ) &&
+            !wcsnicmp( buf + pos, globalrootW, ARRAY_SIZE( globalrootW )))
+            pos += ARRAY_SIZE( globalrootW ) - 1;  /* leave leading '\' for next prefix */
+        else
+            return pos;
+    }
 }
 
 

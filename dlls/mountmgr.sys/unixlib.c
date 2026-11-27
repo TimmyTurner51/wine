@@ -326,7 +326,7 @@ static LONGLONG get_free_bytes_for_important_data(int fd)
     if (!(path = malloc( MAXPATHLEN ))) goto done;
     if (fcntl( fd, F_GETPATH, path ) == -1) goto done;
     if (!(url = CFURLCreateFromFileSystemRepresentation( NULL, (UInt8 *)path, strlen( path ), false ))) goto done;
-    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL )) goto done;
+    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL ) || !num) goto done;
     CFNumberGetValue( num, kCFNumberLongLongType, &space );
 
 done:

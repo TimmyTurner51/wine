@@ -41,6 +41,11 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 
 /* xtajit64.dll functions */
 static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
+/* MADEIRA: the x64 debug registers are the emulator's to keep. The host has no copy of Dr0-Dr7,
+ * so NtGet/SetContextThread with CONTEXT_DEBUG_REGISTERS consults the emulator through these two
+ * (see the get/set paths below). Absent exports leave the pointers NULL and the calls skipped. */
+static void     (WINAPI *pBTCpu64GetContext)(HANDLE,ARM64_NT_CONTEXT*);
+static void     (WINAPI *pBTCpu64SetContext)(HANDLE,const ARM64_NT_CONTEXT*);
 static BOOLEAN  (WINAPI *pBTCpu64IsProcessorFeaturePresent)(UINT);
 /* iOS-only xtajit64 export — see BTInterface.h. On non-iOS hosts the
  * export doesn't exist and the GET_PTR call below returns NULL; the
@@ -447,6 +452,23 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
  * The pointer is exported via ntdll.spec so unix-side can install the address. */
 void *p_ios_jit_translate_addr = NULL;
 
+/* Unix-side ios_jit_retarget_blr. Installed by load_ntdll_functions. NULL
+ * until then, and the thunk returns without doing anything. */
+void *p_ios_jit_retarget = NULL;
+
+void __attribute__((naked)) ios_jit_retarget( void *pe_slot )
+{
+    asm( ".seh_proc \"#ios_jit_retarget\"\n\t"
+         ".seh_endprologue\n\t"
+         "cbz x0, 1f\n\t"
+         "adrp x16, p_ios_jit_retarget\n\t"
+         "ldr x16, [x16, #:lo12:p_ios_jit_retarget]\n\t"
+         "cbz x16, 1f\n\t"
+         "br x16\n\t"
+         "1: ret\n\t"
+         ".seh_endproc" );
+}
+
 void *__attribute__((naked)) xlate_ios_jit( void *ptr )
 {
     asm( ".seh_proc \"#xlate_ios_jit\"\n\t"
@@ -773,6 +795,8 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
 #define GET_PTR(name) p ## name = arm64ec_redirect_ptr( module, \
                                       RtlFindExportedRoutineByName( module, #name ), metadata )
     GET_PTR( BTCpu64FlushInstructionCache );
+    GET_PTR( BTCpu64GetContext );  /* MADEIRA: x64 debug registers live in the emulator. */
+    GET_PTR( BTCpu64SetContext );  /* MADEIRA: and are applied by it, not by the host. */
     GET_PTR( BTCpu64IosAddAliasMapping );  /* iOS-only; NULL on non-iOS hosts. */
     GET_PTR( BTCpu64IosReleaseThreadHolds );  /* iOS-only; ml618 leaked-hold release. */
     GET_PTR( BTCpu64IosSetMonoBridge );  /* iOS-only; ml648 Mono backpatcher bridge. */
@@ -959,13 +983,28 @@ IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module )
 
 static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec, UINT rva, void *ptr )
 {
+    void *slot, *jit;
+
     if (!rva) return;
 
     if (rva < sec->VirtualAddress || rva >= sec->VirtualAddress + sec->Misc.VirtualSize)
         ERR( "rva %x outside of section %s (%lx-%lx)\n", rva,
              sec->Name, sec->VirtualAddress, sec->VirtualAddress + sec->Misc.VirtualSize );
     else
-        *(void **)get_rva( module, rva ) = ptr;
+    {
+        slot = get_rva( module, rva );
+        *(void **)slot = ptr;
+        /* iOS executes this DLL from its JIT-pool copy. The NtProtect sync that
+         * is supposed to mirror the write does not reach every slot: ucrtbase's
+         * __os_arm64x_dispatch_call_no_redirect (RVA 0xe3898) stays 0 in the
+         * pool, and the thunk `adrp; ldr x16,[x8,#0x898]; blr x16` dies at pc=0.
+         * That path is taken once enough kernel32 exports carry a hotpatch
+         * prologue (the ff 25 fast path no longer matches). Write the pool
+         * alias here. xlate_ios_jit is identity when the hook is not installed. */
+        jit = xlate_ios_jit( slot );
+        if (jit && jit != slot)
+            *(void **)jit = ptr;
+    }
 }
 
 /*******************************************************************
@@ -1009,6 +1048,24 @@ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
 #undef SET_FUNC
 
             NtProtectVirtualMemory( NtCurrentProcess(), &base, &size, protect_old, &protect_old );
+            /* The pool copy of __os_arm64x_dispatch_call_no_redirect is what
+             * ucrtbase's `ldr x16,[x8,#0x898]; blr x16` executes. A store to the
+             * executable alias does not change the instruction the CPU fetches.
+             * ios_jit_retarget writes a direct `bl` through the writable alias. */
+            if (metadata->__os_arm64x_dispatch_call_no_redirect)
+            {
+                void *slot = get_rva( module, metadata->__os_arm64x_dispatch_call_no_redirect );
+                void *jit;
+                ios_jit_retarget( slot );
+                jit = xlate_ios_jit( slot );
+                /* volatile: a plain load is forwarded from the store in
+                 * update_hybrid_pointer and prints the register, not the page. */
+                void *pe_val = slot ? *(void * volatile *)slot : NULL;
+                void *jit_val = (jit && jit != slot) ? *(void * volatile *)jit : NULL;
+                ERR( "hybrid-slot no_redirect rva=%lx pe@%p=%p jit@%p=%p\n",
+                     metadata->__os_arm64x_dispatch_call_no_redirect,
+                     slot, pe_val, jit, jit_val );
+            }
             return;
         }
     }
@@ -1809,6 +1866,16 @@ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
     ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
     NTSTATUS status = syscall_NtGetContextThread( handle, &arm_ctx );
 
+    /* MADEIRA: x64 debug registers live in the emulator's thread state and the host has no copy
+     * of them, so ask the emulator to fill them into arm_ctx before the conversion below. This
+     * mirrors the reference fix: a caller that sets Dr0-Dr7 and reads them back must get the same
+     * values, and the host-side conversion alone can only ever return zeros. */
+    if (!status && (context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) &&
+        pBTCpu64GetContext && enter_syscall_callback())
+    {
+        pBTCpu64GetContext( handle, &arm_ctx );
+        leave_syscall_callback();
+    }
     if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx );
 
     /* ml715: WHAT THE CALLER ACTUALLY RECEIVES.
@@ -2296,6 +2363,16 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     ARM64_NT_CONTEXT arm_ctx;
 
     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+
+    /* MADEIRA: the x64 debug registers are the emulator's thread state, not the host's. Hand it the
+     * update before the syscall so the emulator has them from the moment the thread resumes; the
+     * unix half has no storage for them and cannot carry them itself. */
+    if ((context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) &&
+        pBTCpu64SetContext && enter_syscall_callback())
+    {
+        pBTCpu64SetContext( handle, &arm_ctx );
+        leave_syscall_callback();
+    }
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
 
@@ -3583,6 +3660,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
     {
         static LONG rtcs_n;
         if (rtcs_n < 40 && InterlockedIncrement( &rtcs_n ) <= 40)
+        {
             /* ml266 (#47): WHY did the guest fault? Name the guest RIP's memory.
              *
              * FEX's side is correct -- it reconstructs the context and rethrows onto the
@@ -3947,6 +4025,7 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD 
                  (unsigned int)rec->ExceptionCode, rec->ExceptionAddress,
                  (void *)(ULONG_PTR)arm_ctx->Pc, (void *)(ULONG_PTR)context->AMD64_Context.Rip,
                  pResetToConsistentState, get_arm64ec_cpu_area()->InSimulation );
+        }
     }
     if (pResetToConsistentState) pResetToConsistentState( rec, &context->AMD64_Context, arm_ctx );
     {
@@ -4921,7 +5000,7 @@ static void __attribute__((naked)) arm64x_check_call(void)
          ".Ljmp:\n\t"
          "ldrb w16, [x11]\n\t"
          "cmp w16, #0xff\n\t"
-         "b.ne .Lexit\n\t"
+         "b.ne .Lhotpatch\n\t"
          "ldrb w16, [x11, #1]\n\t"
          "cmp w16, #0x25\n\t"               /* ff 25 jmp *xxx(%rip) */
          "b.ne .Lexit\n\t"
@@ -4929,6 +5008,40 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "add x16, x11, #6\n\t"             /* address after jump */
          "ldr x11, [x16, w9, sxtw]\n\t"
          "b \"#arm64x_check_call\"\n"       /* restart checks with jump destination */
+         /* iOS-Madeira ml260: an x64 import thunk that starts with the Windows
+          * hotpatch prologue, `48 8d a4 24 00 00 00 00` (lea rsp,[rsp+0]),
+          * followed by the same `ff 25` jmp. Native x64 binaries -- and every
+          * ARM64EC builtin once winebuild gives its thunks the prologue that
+          * Windows hotpatchable thunks carry -- have this shape, so native
+          * ARM64EC dispatch must skip the prologue and follow the jmp.
+          *
+          * Without this, the `cmp #0xff` above fails, control reaches .Lexit,
+          * and EVERY call through such a thunk takes the x64 exit thunk
+          * instead of the direct path. That is not merely slow: the ml246 note
+          * above records that the exit-thunk detour flattens the ARM64EC
+          * variadic descriptor and breaks variadic callees (the ccontext ==
+          * 0x10 RPC livelock). Measured on device: a kernel32.dll whose thunks
+          * carry prologues reproducibly stops dockhost.exe authorising a
+          * launch, with services.exe and rpcss.exe still starting -- an
+          * RPC-shaped failure, matching this path. Windows ARM64EC has this
+          * skip; ours did not, which is the whole reason the reference's
+          * hotpatch fix could not be enabled without breaking the dock.
+          *
+          * The comparison is done as a 32-bit pattern (0x24a48d48 little
+          * endian) plus a zero high word rather than a literal pool load, so
+          * it needs no alignment. Only a jump to +8 is added; x11 then points
+          * at `ff 25`, whose rel32 is still relative to its own end, so the
+          * `add x16, x11, #6` above addresses the IAT slot correctly. */
+         ".Lhotpatch:\n\t"
+         "ldr w17, [x11]\n\t"
+         "movz w16, #0x8d48\n\t"
+         "movk w16, #0x24a4, lsl #16\n\t"   /* 48 8d a4 24 */
+         "cmp w17, w16\n\t"
+         "b.ne .Lexit\n\t"
+         "ldr w17, [x11, #4]\n\t"
+         "cbnz w17, .Lexit\n\t"             /* high half of the lea must be zero */
+         "add x11, x11, #8\n\t"
+         "b .Ljmp\n\t"
          /* not a special sequence, call the exit thunk */
          ".Lexit:\n\t"
          "mov x9, x11\n\t"

@@ -1,7 +1,6 @@
 MODULE    = hlink.dll
 IMPORTLIB = hlink
-IMPORTS   = uuid shell32 ole32 advapi32
-DELAYIMPORTS = urlmon
+IMPORTS   = uuid shell32 ole32 advapi32 urlmon
 
 SOURCES = \
 	browse_ctx.c \

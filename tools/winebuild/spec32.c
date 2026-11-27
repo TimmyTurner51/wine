@@ -1462,6 +1462,204 @@ void output_def_file( DLLSPEC *spec, struct exports *exports, int import_only )
 }
 
 
+#define IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG 10
+#define IMAGE_DIRECTORY_ENTRY_IAT         12
+
+static unsigned int get_le16( const unsigned char *p ) { return p[0] | (p[1] << 8); }
+static unsigned int get_le32( const unsigned char *p ) { return get_le16( p ) | (get_le16( p + 2 ) << 16); }
+
+static unsigned char *pe_rva_ptr( unsigned char *data, size_t size, const unsigned char *sec,
+                                  unsigned int nb_sec, unsigned int rva, unsigned int len )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_sec; i++, sec += 40)
+    {
+        unsigned int va = get_le32( sec + 12 ), raw_size = get_le32( sec + 16 ), raw_ptr = get_le32( sec + 20 );
+        if (rva < va || rva - va >= raw_size || raw_size - (rva - va) < len) continue;
+        if (raw_ptr + (rva - va) + (size_t)len > size) return NULL;
+        return data + raw_ptr + (rva - va);
+    }
+    return NULL;
+}
+
+/* Like pe_rva_ptr, but bounded by the section's VirtualSize rather than its
+ * SizeOfRawData. The tail of a section is padded out to the file alignment, so
+ * a slot that runs past VirtualSize is still writable in the file yet does not
+ * belong to the mapped section. The last import thunk in a .dll sits exactly
+ * there, and a 16-byte hotpatch prologue written into that padding is silently
+ * cut back to int3 by llvm-strip (every .wcp DLL is stripped), which leaves a
+ * half-written prologue -- `lea rsp,[rsp+imm32]` with the displacement taken
+ * from the padding -- and that export corrupts the stack when it is called. */
+static int pe_rva_in_virtual_size( const unsigned char *sec, unsigned int nb_sec,
+                                   unsigned int rva, unsigned int len )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_sec; i++, sec += 40)
+    {
+        unsigned int va = get_le32( sec + 12 ), vsize = get_le32( sec + 8 );
+        if (rva >= va && rva - va < vsize && vsize - (rva - va) >= len) return 1;
+    }
+    return 0;
+}
+
+/*******************************************************************
+ *         fixup_arm64x_import_thunks
+ *
+ * On x86_64, -import exports point to a thunk with a hotpatch prolog (see output_exports).
+ * On ARM64EC the linker exports its own x64 import thunk instead, a bare "jmp *__imp_x(%rip)"
+ * in a 16-byte slot, which code inspecting export prologues takes for a hook.  Give those
+ * thunks the same shape as on x86_64.
+ */
+static int fixup_arm64x_import_thunks( unsigned char *data, size_t size )
+{
+    static const unsigned char prolog[8] = { 0x48, 0x8d, 0xa4, 0x24, 0x00, 0x00, 0x00, 0x00 };
+    unsigned int nt, nb_sec, opt, nb_dirs, dirs, lc_rva, lc_size, dvrt_rva, dvrt_size;
+    unsigned int chpe_rva, map_rva, map_count, exp_rva = 0, exp_size = 0, iat_rva, iat_size;
+    unsigned int i, j, pos, nb_funcs, funcs_rva, count = 0;
+    unsigned long long image_base, chpe_va;
+    unsigned char *sec, *lc, *dvrt, *chpe, *map, *exp, *funcs;
+    unsigned short machine;
+    int pure_ec;
+
+    if (size < 0x40) return 0;
+    nt = get_le32( data + 0x3c );
+    if (nt > size - 0x108 || memcmp( data + nt, "PE\0\0", 4 )) return 0;
+    /* ARM64X hybrids carry the ARM64 machine; aarch64-windows builtins are pure
+     * ARM64EC and carry the x64 machine with the EC metadata instead.  Both ship
+     * x64 import thunks that anti-tamper inspects, so accept both. */
+    machine = get_le16( data + nt + 4 );
+    if (machine != IMAGE_FILE_MACHINE_ARM64 && machine != IMAGE_FILE_MACHINE_AMD64) return 0;
+    nb_sec = get_le16( data + nt + 6 );
+    opt = nt + 24;
+    if (get_le16( data + opt ) != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+    sec = data + opt + get_le16( data + nt + 20 );
+    if ((size_t)(sec - data) + nb_sec * 40 > size) return 0;
+    image_base = get_le32( data + opt + 24 ) | ((unsigned long long)get_le32( data + opt + 28 ) << 32);
+    nb_dirs = get_le32( data + opt + 108 );
+    dirs = opt + 112;
+    if (nb_dirs <= IMAGE_DIRECTORY_ENTRY_IAT) return 0;
+
+    lc_rva = get_le32( data + dirs + 8 * IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
+    if (!(lc = pe_rva_ptr( data, size, sec, nb_sec, lc_rva, 4 ))) return 0;
+    lc_size = get_le32( lc );
+    if (lc_size < 232 || !(lc = pe_rva_ptr( data, size, sec, nb_sec, lc_rva, lc_size ))) return 0;
+
+    /* A pure ARM64EC image has one export directory holding both the EC entry
+     * points and the x64 thunks that back them, so there is no ARM64X dynamic
+     * relocation to resolve and no CHPE code map to consult. */
+    pure_ec = (machine == IMAGE_FILE_MACHINE_AMD64);
+    if (pure_ec)
+    {
+        exp_rva = get_le32( data + dirs + 8 * 0 /* IMAGE_DIRECTORY_ENTRY_EXPORT */ );
+        exp_size = get_le32( data + dirs + 8 * 0 + 4 );
+        if (!exp_rva) return 0;
+        map = NULL;
+        map_count = 0;
+    }
+
+    /* CHPE code map, to only touch x64 code */
+    if (!pure_ec)
+    {
+    chpe_va = get_le32( lc + 200 ) | ((unsigned long long)get_le32( lc + 204 ) << 32);
+    if (!chpe_va) return 0;
+    chpe_rva = chpe_va - image_base;
+    if (!(chpe = pe_rva_ptr( data, size, sec, nb_sec, chpe_rva, 12 ))) return 0;
+    map_rva = get_le32( chpe + 4 );
+    map_count = get_le32( chpe + 8 );
+    if (!(map = pe_rva_ptr( data, size, sec, nb_sec, map_rva, map_count * 8 ))) return 0;
+
+    /* the x64 view's export directory comes from the ARM64X dynamic relocations */
+    i = get_le16( lc + 228 );
+    if (!i || i > nb_sec) return 0;
+    dvrt_rva = get_le32( sec + (i - 1) * 40 + 12 ) + get_le32( lc + 224 );
+    if (!(dvrt = pe_rva_ptr( data, size, sec, nb_sec, dvrt_rva, 8 ))) return 0;
+    if (get_le32( dvrt ) != 1) return 0;
+    dvrt_size = get_le32( dvrt + 4 );
+    if (!(dvrt = pe_rva_ptr( data, size, sec, nb_sec, dvrt_rva, 8 + dvrt_size ))) return 0;
+    for (pos = 8; pos + 12 <= 8 + dvrt_size; )
+    {
+        unsigned int symbol = get_le32( dvrt + pos ), block_size = get_le32( dvrt + pos + 8 );
+        unsigned int end = pos + 12 + block_size;
+
+        pos += 12;
+        if (end > 8 + dvrt_size) break;
+        if (symbol != 6 /* IMAGE_DYNAMIC_RELOCATION_ARM64X */) { pos = end; continue; }
+        while (pos + 8 <= end)
+        {
+            unsigned int page = get_le32( dvrt + pos ), blk_end = pos + get_le32( dvrt + pos + 4 );
+            if (blk_end <= pos || blk_end > end) break;
+            for (pos += 8; pos + 2 <= blk_end; )
+            {
+                unsigned int entry = get_le16( dvrt + pos ), rva = page + (entry & 0xfff);
+                pos += 2;
+                if (!entry) continue;
+                switch ((entry >> 12) & 3)
+                {
+                case 1:  /* value */
+                    if ((entry >> 14) == 2 && pos + 4 <= blk_end)
+                    {
+                        if (rva == dirs) exp_rva = get_le32( dvrt + pos );
+                        else if (rva == dirs + 4) exp_size = get_le32( dvrt + pos );
+                    }
+                    pos += 1 << (entry >> 14);
+                    break;
+                case 2:  /* delta */
+                    pos += 2;
+                    break;
+                }
+            }
+            pos = blk_end;
+        }
+        pos = end;
+    }
+    }
+    if (!exp_rva || !(exp = pe_rva_ptr( data, size, sec, nb_sec, exp_rva, 40 ))) return 0;
+
+    iat_rva = get_le32( data + dirs + 8 * IMAGE_DIRECTORY_ENTRY_IAT );
+    iat_size = get_le32( data + dirs + 8 * IMAGE_DIRECTORY_ENTRY_IAT + 4 );
+    nb_funcs = get_le32( exp + 20 );
+    funcs_rva = get_le32( exp + 28 );
+    if (!(funcs = pe_rva_ptr( data, size, sec, nb_sec, funcs_rva, nb_funcs * 4 ))) return 0;
+
+    for (i = 0; i < nb_funcs; i++)
+    {
+        unsigned int func = get_le32( funcs + 4 * i ), target;
+        unsigned char *code, pad;
+        int rel, x64 = 0;
+
+        if (!func || (func & 15) || (func >= exp_rva && func < exp_rva + exp_size)) continue;
+        if (pure_ec) x64 = 1;  /* every pure-ARM64EC export slot holds x64 thunk code */
+        for (j = 0; !pure_ec && j < map_count; j++)
+        {
+            unsigned int start = get_le32( map + 8 * j ), len = get_le32( map + 8 * j + 4 );
+            if ((start & 3) == 2 && func >= (start & ~3) && func + 16 <= (start & ~3) + len) x64 = 1;
+        }
+        if (!x64 || !(code = pe_rva_ptr( data, size, sec, nb_sec, func, 16 ))) continue;
+        if (!pe_rva_in_virtual_size( sec, nb_sec, func, 16 )) continue;
+        if (code[0] != 0xff || code[1] != 0x25) continue;
+        pad = code[6];
+        if (pad && pad != 0xcc) continue;
+        for (j = 7; j < 16; j++) if (code[j] != pad) break;
+        if (j < 16) continue;
+        rel = (int)get_le32( code + 2 );
+        target = func + 6 + rel;
+        if (target < iat_rva || target >= iat_rva + iat_size || (target & 7)) continue;
+        rel -= sizeof(prolog);
+        memcpy( code, prolog, sizeof(prolog) );
+        code[8] = 0xff;
+        code[9] = 0x25;
+        code[10] = rel;
+        code[11] = rel >> 8;
+        code[12] = rel >> 16;
+        code[13] = rel >> 24;
+        code[14] = code[15] = pad;
+        count++;
+    }
+    return count;
+}
+
 /*******************************************************************
  *         make_builtin_files
  */
@@ -1501,6 +1699,24 @@ void make_builtin_files( struct strarray files )
                     dll_charact |= IMAGE_DLLCHARACTERISTICS_PREFER_NATIVE;
                     lseek( fd, pos, SEEK_SET );
                     write( fd, &dll_charact, sizeof(dll_charact) );
+                }
+            }
+
+            {
+                struct stat st;
+                unsigned char *data;
+
+                if (!fstat( fd, &st ) && (data = malloc( st.st_size )))
+                {
+                    lseek( fd, 0, SEEK_SET );
+                    if (read( fd, data, st.st_size ) == st.st_size &&
+                        fixup_arm64x_import_thunks( data, st.st_size ))
+                    {
+                        lseek( fd, 0, SEEK_SET );
+                        if (write( fd, data, st.st_size ) != st.st_size)
+                            fatal_perror( "%s: Cannot write", file );
+                    }
+                    free( data );
                 }
             }
         }

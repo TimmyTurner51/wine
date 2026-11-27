@@ -36,6 +36,11 @@ static inline ULONG ctx_flags_x64_to_arm( ULONG flags )
     if (flags & CONTEXT_AMD64_CONTROL) ret |= CONTEXT_ARM64_CONTROL;
     if (flags & CONTEXT_AMD64_INTEGER) ret |= CONTEXT_ARM64_INTEGER;
     if (flags & CONTEXT_AMD64_FLOATING_POINT) ret |= CONTEXT_ARM64_FLOATING_POINT;
+    /* MADEIRA: keep the debug-register half of the request. Without it a caller that asks for
+     * Dr0-Dr7 gets a successful call carrying no debug state at all, which anti-tamper code reads
+     * as "the platform silently dropped what I set". The values themselves come from the
+     * emulator via BTCpu64GetContext/SetContext (see signal_arm64ec.c). */
+    if (flags & CONTEXT_AMD64_DEBUG_REGISTERS) ret |= CONTEXT_ARM64_DEBUG_REGISTERS;
     return ret;
 }
 
@@ -47,6 +52,7 @@ static inline ULONG ctx_flags_arm_to_x64( ULONG flags )
     if (flags & CONTEXT_ARM64_CONTROL) ret |= CONTEXT_AMD64_CONTROL;
     if (flags & CONTEXT_ARM64_INTEGER) ret |= CONTEXT_AMD64_INTEGER;
     if (flags & CONTEXT_ARM64_FLOATING_POINT) ret |= CONTEXT_AMD64_FLOATING_POINT;
+    if (flags & CONTEXT_ARM64_DEBUG_REGISTERS) ret |= CONTEXT_AMD64_DEBUG_REGISTERS;
     return ret;
 }
 
@@ -54,11 +60,17 @@ static inline UINT eflags_to_cpsr( UINT eflags )
 {
     UINT ret = 0;
 
-    if (eflags & 0x0001) ret |= 0x20000000;  /* carry */
-    if (eflags & 0x0040) ret |= 0x40000000;  /* zero */
-    if (eflags & 0x0080) ret |= 0x80000000;  /* negative */
-    if (eflags & 0x0100) ret |= 0x00200000;  /* trap */
-    if (eflags & 0x0800) ret |= 0x10000000;  /* overflow */
+    /* Reserved CPSR bits used by Wine/FEX to round-trip x86 flags which have
+     * no AArch64 PSTATE equivalent during ARM64EC exception dispatch. */
+    if (eflags & 0x0004)  ret |= 0x00010000;  /* parity */
+    if (eflags & 0x0010)  ret |= 0x00020000;  /* adjust */
+    if (eflags & 0x0400)  ret |= 0x00040000;  /* direction */
+    if (eflags & 0x10000) ret |= 0x00080000;  /* resume */
+    if (eflags & 0x0001)  ret |= 0x20000000;  /* carry */
+    if (eflags & 0x0040)  ret |= 0x40000000;  /* zero */
+    if (eflags & 0x0080)  ret |= 0x80000000;  /* negative */
+    if (eflags & 0x0100)  ret |= 0x00200000;  /* trap */
+    if (eflags & 0x0800)  ret |= 0x10000000;  /* overflow */
     return ret;
 }
 
@@ -66,11 +78,15 @@ static inline UINT cpsr_to_eflags( UINT cpsr )
 {
     UINT ret = 0x202;
 
-    if (cpsr & 0x00200000) ret |= 0x0100;  /* trap */
-    if (cpsr & 0x10000000) ret |= 0x0800;  /* overflow */
-    if (cpsr & 0x20000000) ret |= 0x0001;  /* carry */
-    if (cpsr & 0x40000000) ret |= 0x0040;  /* zero */
-    if (cpsr & 0x80000000) ret |= 0x0080;  /* negative */
+    if (cpsr & 0x00010000) ret |= 0x0004;   /* parity */
+    if (cpsr & 0x00020000) ret |= 0x0010;   /* adjust */
+    if (cpsr & 0x00040000) ret |= 0x0400;   /* direction */
+    if (cpsr & 0x00080000) ret |= 0x10000;  /* resume */
+    if (cpsr & 0x00200000) ret |= 0x0100;   /* trap */
+    if (cpsr & 0x10000000) ret |= 0x0800;   /* overflow */
+    if (cpsr & 0x20000000) ret |= 0x0001;   /* carry */
+    if (cpsr & 0x40000000) ret |= 0x0040;   /* zero */
+    if (cpsr & 0x80000000) ret |= 0x0080;   /* negative */
     return ret;
 }
 
@@ -166,6 +182,19 @@ static inline void context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM64EC_
     fpcsr = mxcsr_to_fpcsr( ec_ctx->AMD64_MxCsr );
     arm_ctx->Fpcr = fpcsr;
     arm_ctx->Fpsr = fpcsr >> 32;
+
+    /* MADEIRA: carry the x64 debug registers. ARM64_NT_CONTEXT has no Dr fields, so the x64 ones
+     * ride in its breakpoint and watchpoint slots: Bvr[0..3] hold Dr0..Dr3, and Wvr[0]/Wvr[1] hold
+     * Dr6/Dr7. That is lossless, unlike re-encoding Dr7's control bits as Bcr, and it costs nothing
+     * because a 64-bit guest has no ARM64 watchpoints. Both ends of the trip are ours (this header
+     * and BTCpu64GetContext/SetContext in the emulator), so the convention is private to the pair.
+     * This must stay after the memset above, which zeroes the slots. */
+    arm_ctx->Bvr[0] = ec_ctx->AMD64_Dr0;
+    arm_ctx->Bvr[1] = ec_ctx->AMD64_Dr1;
+    arm_ctx->Bvr[2] = ec_ctx->AMD64_Dr2;
+    arm_ctx->Bvr[3] = ec_ctx->AMD64_Dr3;
+    arm_ctx->Wvr[0] = ec_ctx->AMD64_Dr6;
+    arm_ctx->Wvr[1] = ec_ctx->AMD64_Dr7;
 }
 
 static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_NT_CONTEXT *arm_ctx )
@@ -216,6 +245,14 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
     ec_ctx->X17_3 = arm_ctx->X17 >> 48;
 
     memcpy( ec_ctx->V, arm_ctx->V, sizeof(ec_ctx->V) );
+
+    /* MADEIRA: the other half of the debug-register carry; see context_x64_to_arm. */
+    ec_ctx->AMD64_Dr0 = arm_ctx->Bvr[0];
+    ec_ctx->AMD64_Dr1 = arm_ctx->Bvr[1];
+    ec_ctx->AMD64_Dr2 = arm_ctx->Bvr[2];
+    ec_ctx->AMD64_Dr3 = arm_ctx->Bvr[3];
+    ec_ctx->AMD64_Dr6 = arm_ctx->Wvr[0];
+    ec_ctx->AMD64_Dr7 = arm_ctx->Wvr[1];
 }
 
 #endif /* __aarch64__ || __arm64ec__ */

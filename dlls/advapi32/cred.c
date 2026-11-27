@@ -315,7 +315,9 @@ static DWORD host_write_credential( const CREDENTIALW *credential, BOOL preserve
 
     mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
                        OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    /* ml322: without mountmgr.sys (e.g. Madeira Dock sessions on iOS), treat host
+     * credential storage as unsupported so callers fall back to the registry store. */
+    if (mgr == INVALID_HANDLE_VALUE) return ERROR_NOT_SUPPORTED;
 
     size = sizeof(*cred) + (lstrlenW( credential->TargetName ) + lstrlenW( credential->UserName ) + 2) * sizeof(WCHAR);
     size += credential->CredentialBlobSize;
@@ -755,7 +757,9 @@ static DWORD host_delete_credential( const WCHAR *targetname )
 
     mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
                        OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    /* ml322: without mountmgr.sys (e.g. Madeira Dock sessions on iOS), treat host
+     * credential storage as unsupported so callers fall back to the registry store. */
+    if (mgr == INVALID_HANDLE_VALUE) return ERROR_NOT_SUPPORTED;
 
     size = sizeof(*cred) + name_size;
     if (!(cred = malloc( size )))
@@ -914,7 +918,8 @@ static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **cred
     }
 
     mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    /* ml322: without mountmgr.sys, do not fail CredEnumerateW after registry_enumerate_credentials succeeded. */
+    if (mgr == INVALID_HANDLE_VALUE) return ERROR_NOT_SUPPORTED;
 
     size = FIELD_OFFSET( struct mountmgr_credential_list, creds[CRED_LIST_COUNT] ) + filter_size + CRED_DATA_SIZE;
     if (!(list = malloc( size )))
@@ -1014,9 +1019,17 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
 
     TRACE("(%s, 0x%lx, %p, %p)\n", debugstr_w(Filter), Flags, Count, Credentials);
 
-    if (Flags)
+#ifndef CRED_ENUMERATE_ALL_CREDENTIALS
+#define CRED_ENUMERATE_ALL_CREDENTIALS 0x1
+#endif
+    if (Flags & ~CRED_ENUMERATE_ALL_CREDENTIALS)
     {
         SetLastError(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
+    if ((Flags & CRED_ENUMERATE_ALL_CREDENTIALS) && Filter)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
@@ -1167,7 +1180,9 @@ static DWORD host_read_credential( const WCHAR *targetname, CREDENTIALW **ret_cr
 
     mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
                        OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    /* ml322: without mountmgr.sys (e.g. Madeira Dock sessions on iOS), treat host
+     * credential storage as unsupported so callers fall back to the registry store. */
+    if (mgr == INVALID_HANDLE_VALUE) return ERROR_NOT_SUPPORTED;
 
     size_in = sizeof(*cred_in) + size_name;
     if (!(cred_in = malloc( size_in )))

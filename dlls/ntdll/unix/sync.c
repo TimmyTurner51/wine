@@ -43,6 +43,9 @@
 #include <sys/time.h>
 #include <poll.h>
 #include <unistd.h>
+#ifdef WINE_IOS
+#include <dlfcn.h>
+#endif
 #ifdef HAVE_SCHED_H
 # include <sched.h>
 #endif
@@ -1446,6 +1449,34 @@ void madeira_fast_flush_pid(void)
     server_leave_uninterrupted_section( &madeira_fast_mutex, &sigset );
 }
 
+#ifdef WINE_IOS
+/* Match server_ios.c: when built into libntdll_unix.dylib and loaded by an older app
+ * that did not start wineserver through madeira_unix_half_wineserver_main, resolve
+ * madeira_sync_cells from the host app via dlsym(RTLD_DEFAULT, ...) so fastsync reads
+ * the running server's table instead of this dylib's idle copy. */
+extern int madeira_unix_half_is_dylib __attribute__((weak));
+extern volatile int madeira_unix_half_wineserver_active __attribute__((weak));
+
+static inline struct madeira_sync_cell *ios_active_sync_cells( void )
+{
+    if (!&madeira_unix_half_is_dylib || !madeira_unix_half_is_dylib ||
+        (&madeira_unix_half_wineserver_active &&
+         __atomic_load_n( &madeira_unix_half_wineserver_active, __ATOMIC_ACQUIRE )))
+        return madeira_sync_cells;
+    static struct madeira_sync_cell *host_cells;
+    static int resolved;
+    if (!__atomic_load_n( &resolved, __ATOMIC_ACQUIRE ))
+    {
+        struct madeira_sync_cell *p = (struct madeira_sync_cell *)dlsym( RTLD_DEFAULT, "madeira_sync_cells" );
+        host_cells = p ? p : madeira_sync_cells;
+        __atomic_store_n( &resolved, 1, __ATOMIC_RELEASE );
+    }
+    return host_cells;
+}
+#else
+static inline struct madeira_sync_cell *ios_active_sync_cells( void ) { return madeira_sync_cells; }
+#endif
+
 /* Returns the cell for `handle', or NULL for "use the server".  `access' is
  * the right the caller needs; without it we return NULL so the slow path
  * produces the real STATUS_ACCESS_DENIED.  *gen_out is the generation the
@@ -1483,7 +1514,7 @@ static struct madeira_sync_cell *madeira_fast_lookup( HANDLE handle, ACCESS_MASK
         {
             if (idx < 0) return NULL;                       /* known: no cell */
             if ((acc & access) != access) return NULL;
-            cell = &madeira_sync_cells[idx];
+            cell = &ios_active_sync_cells()[idx];
             if (MADEIRA_SG_GEN( __atomic_load_n( &cell->sg, __ATOMIC_ACQUIRE ) ) == gen)
             {
                 /* the kind is immutable for this generation, and the load
@@ -1527,7 +1558,7 @@ static struct madeira_sync_cell *madeira_fast_lookup( HANDLE handle, ACCESS_MASK
         return NULL;
     }
     man  = !!(type & MADEIRA_FAST_REPLY_MANUAL);
-    cell = &madeira_sync_cells[idx];
+    cell = &ios_active_sync_cells()[idx];
     /* the handle we hold pins the object, which pins the cell */
     gen  = MADEIRA_SG_GEN( __atomic_load_n( &cell->sg, __ATOMIC_ACQUIRE ) );
     madeira_fast_publish( e, h, pid, idx, gen, acc, man );
@@ -1893,7 +1924,7 @@ static unsigned int madeira_fast_watchdog_check( HANDLE handle, unsigned int fla
              "the server reports it not signaled while the cell says signaled, so this object "
              "now uses the server path only\n",
              handle, kind == MADEIRA_CELL_KIND_SEM ? "sem" : "event",
-             (int)(cell - madeira_sync_cells), st, st2,
+             (int)(cell - ios_active_sync_cells()), st, st2,
              __atomic_load_n( &cell->waiters, __ATOMIC_RELAXED ),
              __atomic_load_n( &cell->srv_waiters, __ATOMIC_RELAXED ) );
 
@@ -4921,6 +4952,7 @@ static struct
     const void *addr;   /* wait-on-address cookie; NULL = not currently parked */
     ULONGLONG since;    /* NtQuerySystemTime at park entry */
     int inf;            /* 1 = INFINITE wait */
+    unsigned int w0_park; /* ml459: word at addr at park entry (aligned 4B) */
 } ios_alert_waiters[IOS_ALERT_WAITER_MAX];
 
 static int ios_alert_waiter_slot( void *tid )
@@ -5051,6 +5083,47 @@ void ios_alert_waiter_dump(void)
         dprintf( 2, "[waiters]  tid=%04x addr=%p age=%ds %s w0=%08x w1=%08x\n",
                  (int)(ULONG_PTR)tid, a, (int)age,
                  ios_alert_waiters[i].inf ? "INF" : "TMO", w0, w1 );
+    }
+
+    /* ml459 (#74, 2026-11-26): STALE-PARK NUDGE — the lost-wake cure.
+     * ml444's dumps show the waited word CHANGING under parked waiters
+     * (0x705fb87580: 0x17 -> 0x6 with six parked; 0x70636d5898: a live counter
+     * at 500 with the crowd growing 4->7->9): the register-after-check race —
+     * the word moved before the waiter registered, the one wake went nowhere,
+     * and no later transition will ever fire.  RtlWaitOnAddress is a
+     * compare-loop API (every caller re-checks and re-parks after ANY return),
+     * so a delivered alert is always safe: it either IS the lost wake (the
+     * thread re-checks, sees the change, proceeds) or a cheap spurious
+     * re-park.  Nudge waiters whose word changed since park (age >= 15 s so a
+     * wake already in flight is not raced) and every >=120 s parker
+     * regardless — the sentinel-word and unknown-predicate safety valve.
+     * Capped per cycle; a re-park resets `since`, so a legitimately sleeping
+     * thread gets at most one nudge per 15 s of honest parking. */
+    {
+        int nudged = 0;
+        for (i = 0; i < IOS_ALERT_WAITER_MAX && nudged < 16; i++)
+        {
+            const void *a = ios_alert_waiters[i].addr;
+            void *tid = ios_alert_waiters[i].tid;
+            LONGLONG age;
+            unsigned int w0 = 0xdeaddead;
+            int changed = 0;
+            if (!a || !tid) continue;
+            age = (now.QuadPart - (LONGLONG)ios_alert_waiters[i].since) / 10000000;
+            if (age < 15) continue;
+            if (!((ULONG_PTR)a & 1) && (ULONG_PTR)a > 0x10000 && (ULONG_PTR)a < 0x8000000000ULL)
+            {
+                ULONG_PTR al = (ULONG_PTR)a & ~3ULL;
+                if (ios_alert_waiter_read( &w0, (void *)al, sizeof(w0) ) &&
+                    w0 != ios_alert_waiters[i].w0_park) changed = 1;
+            }
+            if (!changed && age < 120) continue;
+            NtAlertThreadByThreadId( (HANDLE)(ULONG_PTR)tid );
+            nudged++;
+            dprintf( 2, "[waiters] nudge tid=%04x addr=%p age=%ds %s rev=ml459\n",
+                     (int)(ULONG_PTR)tid, a, (int)age,
+                     changed ? "word-changed (lost wake)" : "120s safety valve" );
+        }
     }
 }
 
@@ -5354,6 +5427,17 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             ios_alert_waiters[ios_wslot].since = ios_wnow.QuadPart;
             ios_alert_waiters[ios_wslot].inf = !timeout;
             ios_alert_waiters[ios_wslot].addr = address ? address : (const void *)0x1;
+            /* ml459: remember the compared word so the monitor can see a
+             * CHANGE under a parked waiter — the lost-wake signature. */
+            ios_alert_waiters[ios_wslot].w0_park = 0xdeaddead;
+            if (address && !((ULONG_PTR)address & 1) &&
+                (ULONG_PTR)address > 0x10000 && (ULONG_PTR)address < 0x8000000000ULL)
+            {
+                unsigned int wp = 0;
+                ULONG_PTR al = (ULONG_PTR)address & ~3ULL;
+                if (ios_alert_waiter_read( &wp, (void *)al, sizeof(wp) ))
+                    ios_alert_waiters[ios_wslot].w0_park = wp;
+            }
         }
 
         if (!ios_alert_spin_loaded)   /* ml1122: madeira.cfg alert-spin-us (default 0) */
