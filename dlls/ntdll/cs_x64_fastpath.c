@@ -183,6 +183,58 @@ static const BYTE srw_acquire_shared_x64[] =
 };
 #define SRW_ACQ_S_SLOT 30
 
+/* ml1329 - release stubs: mirror sync.c's conditional-wake protocol (the
+ * shared-waiter marker lives in bit 15 of the exclusive-waiter field), so an
+ * uncontended release retires entirely inside x64: no wake, no thunk. */
+static const BYTE srw_release_excl_x64[] =
+{
+    0x8b,0x01,                            /* mov eax, [rcx]        eax = old */
+    0x41,0x89,0xc0,                       /* mov r8d, eax          r8d = old (marker test) */
+    0x89,0xc2,                            /* mov edx, eax */
+    0x81,0xe2,0xfe,0xff,0xfe,0xff,        /* and edx, 0xfffefffe   owners=0, held=0 */
+    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       old exclusive-waiter count */
+    0x75,0x06,                            /* jnz 27                count -> keep the marker */
+    0x81,0xe2,0xff,0x7f,0xff,0xff,        /* and edx, 0xffff7fff   count==0 -> drop marker with this CAS */
+    0xf0,0x0f,0xb1,0x11,              /* 27: lock cmpxchg [rcx], edx */
+    0x75,0x24,                            /* jnz 69                CAS failed -> slow (state intact) */
+    0x89,0xd0,                            /* mov eax, edx */
+    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       new count */
+    0x75,0x0f,                            /* jnz 58                exclusive waiter -> wake single */
+    0x41,0xf7,0xc0,0x00,0x80,0x00,0x00,   /* test r8d, 0x8000      shared waiters parked? */
+    0x74,0x10,                            /* jz 68                 nobody parked -> ret (the win) */
+    0xff,0x25,0x11,0x00,0x00,0x00,    /* 52: jmp [rip+0x11]    -> 75 wake all */
+    0x48,0x83,0xc1,0x02,              /* 58: add rcx, 2        &owners */
+    0xff,0x25,0x0f,0x00,0x00,0x00,    /* 62: jmp [rip+0x0f]    -> 83 wake single */
+    0xc3,                             /* 68: ret */
+    0xff,0x25,0x10,0x00,0x00,0x00,    /* 69: jmp [rip+0x10]    -> 91 slow */
+    /* 75 */ 0,0,0,0,0,0,0,0,
+    /* 83 */ 0,0,0,0,0,0,0,0,
+    /* 91 */ 0,0,0,0,0,0,0,0,
+};
+#define SRW_RELX_WA_SLOT   75
+#define SRW_RELX_WS_SLOT   83
+#define SRW_RELX_SLOW_SLOT 91
+
+static const BYTE srw_release_shared_x64[] =
+{
+    0x8b,0x11,                            /* mov edx, [rcx]        old */
+    0x81,0xea,0x00,0x00,0x01,0x00,        /* sub edx, 0x10000      owners-- */
+    0xf0,0x0f,0xb1,0x11,                  /* lock cmpxchg [rcx], edx */
+    0x75,0x18,                            /* jnz 38                CAS failed -> slow */
+    0xf7,0xc2,0x00,0x00,0xff,0xff,        /* test edx, 0xffff0000  new owners? */
+    0x75,0x16,                            /* jnz 44                owners remain -> ret */
+    0x89,0xd0,                            /* mov eax, edx */
+    0x81,0xe0,0xfe,0x7f,0x00,0x00,        /* and eax, 0x7ffe       exclusive waiters? */
+    0x74,0x0c,                            /* jz 44                 nobody parked -> ret (the win) */
+    0xff,0x25,0x07,0x00,0x00,0x00,    /* 32: jmp [rip+0x07]    -> 45 wake single */
+    0xff,0x25,0x09,0x00,0x00,0x00,    /* 38: jmp [rip+0x09]    -> 53 slow */
+    0xc3,                             /* 44: ret */
+    /* 45 */ 0,0,0,0,0,0,0,0,
+    /* 53 */ 0,0,0,0,0,0,0,0,
+};
+#define SRW_RELS_WS_SLOT   45
+#define SRW_RELS_SLOW_SLOT 53
+
 /* ml1329: ucrtbase memcpy/memset. The EC round trip (~100 cycles of glue)
  * costs more than the copy for the small sizes games call at thousands of
  * calls a second; `rep movsb/stosb` stays inside the JIT. >= 4 KiB goes to
@@ -234,6 +286,13 @@ C_ASSERT( sizeof(srw_acquire_excl_x64) == 38 && SRW_ACQ_X_SLOT + 8 == sizeof(srw
 C_ASSERT( sizeof(srw_acquire_shared_x64) == 38 && SRW_ACQ_S_SLOT + 8 == sizeof(srw_acquire_shared_x64) );
 C_ASSERT( sizeof(mem_memcpy_x64) == 42 && MEMCPY_SLOT + 8 == sizeof(mem_memcpy_x64) );
 C_ASSERT( sizeof(mem_memset_x64) == 42 && MEMSET_SLOT + 8 == sizeof(mem_memset_x64) );
+C_ASSERT( sizeof(srw_release_excl_x64) == 99 &&
+          SRW_RELX_WA_SLOT + 8 == SRW_RELX_WS_SLOT &&
+          SRW_RELX_WS_SLOT + 8 == SRW_RELX_SLOW_SLOT &&
+          SRW_RELX_SLOW_SLOT + 8 == sizeof(srw_release_excl_x64) );
+C_ASSERT( sizeof(srw_release_shared_x64) == 61 &&
+          SRW_RELS_WS_SLOT + 8 == SRW_RELS_SLOW_SLOT &&
+          SRW_RELS_SLOW_SLOT + 8 == sizeof(srw_release_shared_x64) );
 
 /* Read once at startup. Unset means `dflt`; "1" on, anything else off.
  * ml1329: the query status is kept for the install's diagnostic line, and a
@@ -415,7 +474,9 @@ static void madeira_x64_fastpath_install(void)
     BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
     void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
     BYTE *srw_init_ffs = NULL, *srw_ax_ffs = NULL, *srw_as_ffs = NULL;
-    void *srw_ax_ec = NULL, *srw_as_ec = NULL;
+    BYTE *srw_rx_ffs = NULL, *srw_rs_ffs = NULL;
+    void *srw_ax_ec = NULL, *srw_as_ec = NULL, *srw_rx_ec = NULL, *srw_rs_ec = NULL;
+    void *wake_all_ec = NULL, *wake_single_ec = NULL;
     BYTE *page = NULL;
     SIZE_T size = 0x1000;
     ULONG old;
@@ -463,6 +524,13 @@ static void madeira_x64_fastpath_install(void)
         srw_init_ffs = x64_fp_find_ffs( ntdll, "RtlInitializeSRWLock", &srw_init_ec );
         srw_ax_ffs   = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockExclusive", &srw_ax_ec );
         srw_as_ffs   = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockShared", &srw_as_ec );
+        /* ml1329: the release stubs tail-jump to the EC wake functions when
+         * (and only when) somebody is actually parked. Missing pieces only
+         * skip the releases, the acquires still install. */
+        srw_rx_ffs   = x64_fp_find_ffs( ntdll, "RtlReleaseSRWLockExclusive", &srw_rx_ec );
+        srw_rs_ffs   = x64_fp_find_ffs( ntdll, "RtlReleaseSRWLockShared", &srw_rs_ec );
+        x64_fp_find_ffs( ntdll, "RtlWakeAddressAll", &wake_all_ec );
+        x64_fp_find_ffs( ntdll, "RtlWakeAddressSingle", &wake_single_ec );
         if (!srw_init_ffs || !srw_ax_ffs || !srw_as_ffs)
         {
             ERR( "[cs-x64] srw not installed: init=%p ax=%p as=%p\n", srw_init_ffs, srw_ax_ffs, srw_as_ffs );
@@ -494,6 +562,16 @@ static void madeira_x64_fastpath_install(void)
     x64_fp_fill_slot( page + 0x280, SRW_ACQ_X_SLOT, srw_ax_ec );
     memcpy( page + 0x300, srw_acquire_shared_x64, sizeof(srw_acquire_shared_x64) );
     x64_fp_fill_slot( page + 0x300, SRW_ACQ_S_SLOT, srw_as_ec );
+    if (srw_rx_ffs && srw_rs_ffs && wake_all_ec && wake_single_ec)
+    {
+        memcpy( page + 0x380, srw_release_excl_x64, sizeof(srw_release_excl_x64) );
+        x64_fp_fill_slot( page + 0x380, SRW_RELX_WA_SLOT, wake_all_ec );
+        x64_fp_fill_slot( page + 0x380, SRW_RELX_WS_SLOT, wake_single_ec );
+        x64_fp_fill_slot( page + 0x380, SRW_RELX_SLOW_SLOT, srw_rx_ec );
+        memcpy( page + 0x420, srw_release_shared_x64, sizeof(srw_release_shared_x64) );
+        x64_fp_fill_slot( page + 0x420, SRW_RELS_WS_SLOT, wake_single_ec );
+        x64_fp_fill_slot( page + 0x420, SRW_RELS_SLOW_SLOT, srw_rs_ec );
+    }
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
     NtFlushInstructionCache( GetCurrentProcess(), page, size );
 
@@ -536,6 +614,9 @@ static void madeira_x64_fastpath_install(void)
         BOOL ok = x64_fp_redirect( srw_ax_ffs, page + 0x280 ) &&
                   x64_fp_redirect( srw_as_ffs, page + 0x300 ) &&
                   x64_fp_redirect( srw_init_ffs, page + 0x200 );
+        if (srw_rx_ffs && srw_rs_ffs && wake_all_ec && wake_single_ec)
+            ok = ok && x64_fp_redirect( srw_rx_ffs, page + 0x380 ) &&
+                       x64_fp_redirect( srw_rs_ffs, page + 0x420 );
         ERR( "[cs-x64] srw %s init=%p->%p ax=%p->%p as=%p->%p\n", ok ? "installed" : "PARTIAL",
              srw_init_ffs, page + 0x200, srw_ax_ffs, page + 0x280, srw_as_ffs, page + 0x300 );
         fp_bang( "[cs-x64] ml1329 srw stubs ", ok ? 1 : 0 );
