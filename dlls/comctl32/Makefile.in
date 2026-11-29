@@ -40,7 +40,9 @@ SOURCES = \
 	smoothscroll.c \
 	status.c \
 	string.c \
+	syslink.c \
 	tab.c \
+	taskdialog.c \
 	toolbar.c \
 	tooltips.c \
 	trackbar.c \
