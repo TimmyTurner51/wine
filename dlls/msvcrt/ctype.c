@@ -476,6 +476,13 @@ int CDECL _toupper_l(int c, _locale_t locale)
     pthreadlocinfo locinfo;
     unsigned char str[2], *p = str, ret[2];
 
+    /* ml1407: ASCII before the locale. a-z -> A-Z is identical in every code page
+     * msvcrt supports, and msvcrt!tolower/toupper are the hottest sampled functions
+     * in the FH6 profile (71,014/s for tolower alone): two table loads plus a TLS
+     * read for a byte that is almost always ASCII. */
+    if((unsigned)(c - 'a') < 26) return c - ('a' - 'A');
+    if((unsigned)c < 128) return c;
+
     if(!locale)
         locinfo = get_locinfo();
     else
@@ -533,6 +540,10 @@ int CDECL _tolower_l(int c, _locale_t locale)
 {
     pthreadlocinfo locinfo;
     unsigned char str[2], *p = str, ret[2];
+
+    /* ml1407: see _toupper_l -- ASCII first, the locale only for the rest. */
+    if((unsigned)(c - 'A') < 26) return c + ('a' - 'A');
+    if((unsigned)c < 128) return c;
 
     if(!locale)
         locinfo = get_locinfo();

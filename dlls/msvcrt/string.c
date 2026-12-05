@@ -1379,9 +1379,10 @@ int CDECL strcat_s( char* dst, size_t elem, const char* src )
  */
 char* __cdecl strcat( char *dst, const char *src )
 {
-    char *d = dst;
-    while (*d) d++;
-    while ((*d++ = *src++));
+    /* ml1402: two word-at-a-time passes beat a byte loop over both strings;
+     * strcat was in the same hot path as strlen during the FH6 load profile. */
+    size_t len = strlen( dst );
+    memmove( dst + len, src, strlen( src ) + 1 );
     return dst;
 }
 
@@ -1561,12 +1562,51 @@ int CDECL _atoldbl(_LDOUBLE *value, char *str)
 
 /*********************************************************************
  *              strlen (MSVCRT.@)
+ *
+ * ml1402: the generic C loop below is what the ARM64/ARM64EC build used, and
+ * a device profile of Forza Horizon 6 loading put 15.5% of all sampled CPU in
+ * this one function (byte loop, no SIMD, no word loads). Wine only supplies
+ * architecture-specific string routines for x86, so everything else inherits
+ * the scalar implementations from dlls/msvcrt/string.c.
+ *
+ * The word loop aligns the pointer first, so every 8-byte load is aligned and
+ * can never cross a page boundary into unmapped memory; bytes before the NUL
+ * inside the final word are then found with a byte scan.
  */
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
+#define ML1402_HASZERO(x) (((x) - 0x0101010101010101ull) & ~(x) & 0x8080808080808080ull)
+static inline uint64_t ml1402_load64(const char *p)
+{
+    uint64_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+#endif
+
 size_t __cdecl strlen(const char *str)
 {
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
+    const char *s = str;
+
+    while ((uintptr_t)s & (sizeof(uint64_t) - 1))
+    {
+        if (!*s) return (size_t)(s - str);
+        s++;
+    }
+    for (;;)
+    {
+        if (ML1402_HASZERO(ml1402_load64(s)))
+        {
+            while (*s) s++;
+            return (size_t)(s - str);
+        }
+        s += sizeof(uint64_t);
+    }
+#else
     const char *s = str;
     while (*s) s++;
     return s - str;
+#endif
 }
 
 /******************************************************************
@@ -1574,12 +1614,33 @@ size_t __cdecl strlen(const char *str)
  */
 size_t CDECL strnlen(const char *s, size_t maxlen)
 {
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
+    size_t i = 0;
+
+    while (i < maxlen && ((uintptr_t)(s + i) & (sizeof(uint64_t) - 1)))
+    {
+        if (!s[i]) return i;
+        i++;
+    }
+    while (i + sizeof(uint64_t) <= maxlen)
+    {
+        if (ML1402_HASZERO(ml1402_load64(s + i)))
+        {
+            while (i < maxlen && s[i]) i++;
+            return i;
+        }
+        i += sizeof(uint64_t);
+    }
+    while (i < maxlen && s[i]) i++;
+    return i;
+#else
     size_t i;
 
     for(i=0; i<maxlen; i++)
         if(!s[i]) break;
 
     return i;
+#endif
 }
 
 /*********************************************************************
@@ -1873,8 +1934,18 @@ unsigned __int64 CDECL _strtoui64_l(const char *nptr, char **endptr, int base, _
     }
 
     while(*nptr) {
-        char cur = _tolower_l(*nptr, locale);
+        /* ml1409: fold the case here instead of calling _tolower_l per character.
+         * ASCII lower-casing is the same in every code page msvcrt supports, and a
+         * device profile of Forza Horizon 6 put this parse loop at ~330,000 calls a
+         * second (~3.3M _tolower_l calls with it); bytes >= 0x80 still go to the
+         * locale, so behaviour is unchanged for anything that is not ASCII. */
+        char cur = *nptr;
         int v;
+
+        if(cur >= 'A' && cur <= 'Z')
+            cur = cur - 'A' + 'a';
+        else if((unsigned char)cur >= 0x80)
+            cur = (char)_tolower_l(cur, locale);
 
         if(cur>='0' && cur<='9') {
             if(cur >= '0'+base)
@@ -3249,11 +3320,41 @@ void *__cdecl memset(void *dst, int c, size_t n)
  */
 char* __cdecl strchr(const char *str, int c)
 {
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
+    /* ml1402: word-at-a-time, aligned first so a load cannot cross a page. */
+    const char *s = str;
+    const char ch = (char)c;
+    uint64_t mask;
+
+    while ((uintptr_t)s & (sizeof(uint64_t) - 1))
+    {
+        if (*s == ch) return (char *)s;
+        if (!*s) return NULL;
+        s++;
+    }
+    mask = 0x0101010101010101ull * (unsigned char)c;
+    for (;;)
+    {
+        uint64_t v = ml1402_load64(s);
+        if (ML1402_HASZERO(v) || ML1402_HASZERO(v ^ mask))
+        {
+            const char *p = s;
+            while (p < s + sizeof(uint64_t))
+            {
+                if (*p == ch) return (char *)p;
+                if (!*p) return NULL;
+                p++;
+            }
+        }
+        s += sizeof(uint64_t);
+    }
+#else
     do
     {
         if (*str == (char)c) return (char*)str;
     } while (*str++);
     return NULL;
+#endif
 }
 
 /*********************************************************************
@@ -3308,6 +3409,16 @@ int __cdecl strncmp(const char *str1, const char *str2, size_t len)
 /*********************************************************************
  *                  _strnicmp_l   (MSVCRT.@)
  */
+/* ml1447: _tolower_l's body for the 0..255 domain, without the per-character
+ * locale lookup. Kept next to its only caller so the equivalence is visible. */
+static inline int ml1447_fold(pthreadlocinfo locinfo, unsigned char c)
+{
+    if ((unsigned)(c - 'A') < 26) return c + ('a' - 'A');
+    if (c < 128) return c;
+    if (locinfo->pctype[c] & _UPPER) return locinfo->pclmap[c];
+    return c;
+}
+
 int __cdecl _strnicmp_l(const char *s1, const char *s2,
         size_t count, _locale_t locale)
 {
@@ -3341,9 +3452,22 @@ int __cdecl _strnicmp_l(const char *s1, const char *s2,
         return (unsigned char)c1 - (unsigned char)c2;
     }
 
+    /* ml1447: fold inline instead of calling _tolower_l once per character.
+     *
+     * _tolower_l(c, locale) is get_locinfo()/update_thread_locale() -- a TLS
+     * lookup -- followed by two table loads. This loop calls no guest code and
+     * the locale cannot change underneath it, so locinfo is already in hand and
+     * the call only re-takes what it does not need. FH6's hottest native
+     * routines were _strnicmp (13.4M calls/s) and tolower (4.3M/s) for exactly
+     * this reason (campaign doc sec.17).
+     *
+     * The three cases are _tolower_l's own body reduced to the domain this
+     * function can produce: (unsigned char) makes c 0..255, so ml1407's ASCII
+     * shortcuts apply verbatim and the multibyte branch is unreachable.
+     */
     do {
-        c1 = _tolower_l((unsigned char)*s1++, locale);
-        c2 = _tolower_l((unsigned char)*s2++, locale);
+        c1 = ml1447_fold(locinfo, *s1++);
+        c2 = ml1447_fold(locinfo, *s2++);
     }while(--count && c1 && c1==c2);
 
     return c1-c2;

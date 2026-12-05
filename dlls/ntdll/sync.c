@@ -901,7 +901,13 @@ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS
  * second on a few shared cache lines. Costs: [srw] park dumps lose their holder
  * history and [xp-api] shows WaitOnAddress/wake1/wakeAll as 0. Locking itself is
  * unchanged. Read once by the loader, before application threads run. */
-static BOOL ios_sync_lean;
+static BOOL ios_sync_lean = TRUE;   /* ml1407: the SRW history ring + WaitOnAddress
+                                     * counters are OFF by default. ios_srw_note was the
+                                     * top sampled function in the FH6 profile (67,797/s)
+                                     * and it only records ring events for a deadlock
+                                     * investigation. MADEIRA_SRW_RING=1 turns them back
+                                     * on; the env is read below, so the default no longer
+                                     * depends on the app exporting anything. */
 
 void sync_init_madeira_lean(void)
 {
@@ -912,7 +918,19 @@ void sync_init_madeira_lean(void)
     value.Buffer = buffer;
     value.MaximumLength = sizeof(buffer);
     if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
-        value.Length != sizeof(WCHAR) || buffer[0] != '1') return;
+        value.Length != sizeof(WCHAR) || buffer[0] != '1') {
+        /* ml1407: default is lean; MADEIRA_SRW_RING=1 is the way back to the ring
+         * and the counters (an SRW deadlock hunt needs them, FH6 does not). */
+        RtlInitUnicodeString( &name, L"MADEIRA_SRW_RING" );
+        value.Buffer = buffer;
+        value.MaximumLength = sizeof(buffer);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+            value.Length == sizeof(WCHAR) && buffer[0] == '1') {
+            ios_sync_lean = FALSE;
+            ERR( "[sync-lean] MADEIRA_SRW_RING=1: SRW history ring and WaitOnAddress counters ON\n" );
+        }
+        return;
+    }
     ios_sync_lean = TRUE;
     ERR( "[sync-lean] MADEIRA_SYNC_LEAN=1: SRW history ring and WaitOnAddress counters off\n" );
 }

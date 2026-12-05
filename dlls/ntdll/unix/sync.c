@@ -2198,6 +2198,11 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
 volatile long long ios_xp_set_event, ios_xp_reset_event, ios_xp_pulse_event;
 volatile long long ios_xp_wait_single, ios_xp_wait_multi, ios_xp_wait_zero, ios_xp_wait_zero_timeout;
 volatile long long ios_xp_yield, ios_xp_yield_slept, ios_xp_delay, ios_xp_delay_hist[6];
+/* ml1125: the deepest yield streak any thread has reached, and how often a thread's
+ * streak was thrown away by the reset window. Together these say whether the
+ * adaptive yield is reachable at all: if max stays at 1-2 while resets climb, every
+ * streak is dying at the 2 ms boundary and no threshold can engage the guard. */
+volatile long long ios_xp_yield_streak_max, ios_xp_yield_window_reset;
 
 /* ml1133: ECO QoS. Across ph-rdr82..88 the SoC clamped the CPU clock after the
  * same ~250 J of CPU energy spent above ~2.3 W (six runs within +-3 %). The
@@ -3614,16 +3619,27 @@ NTSTATUS WINAPI NtYieldExecution(void)
         unsigned long long now;
         clock_gettime( CLOCK_MONOTONIC, &ts );
         now = (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
-        static long long ios_ysleep = -1, ios_ystreak = 256;   /* ml1124: madeira.cfg yield-sleep-us (default 100, 0 = never sleep), yield-streak (256) */
+        static long long ios_ysleep = -1, ios_ystreak = 256, ios_ywindow = 2000;   /* ml1124: madeira.cfg yield-sleep-us (default 100, 0 = never sleep), yield-streak (256) */
         if (ios_ysleep < 0)
         {
             ios_ystreak = madeira_cfg_int( "yield-streak", 256 );
             ios_ysleep = madeira_cfg_int( "yield-sleep-us", 100 );
             if (ios_ysleep < 0) ios_ysleep = 0;
-            fprintf( stderr, "[sync-census] ml1124 adaptive yield: sleep %lld us after %lld back-to-back yields%s\n",
-                     ios_ysleep, ios_ystreak, ios_ysleep ? "" : " (DISABLED)" );
+            /* ml1125: the reset window, not the threshold, is what made this dead.
+             * The counter used to reset to 0 whenever two yields were >2 ms apart, and a
+             * yield on this device costs ~2.8 ms off-core, so the streak could never
+             * exceed 0 -- `slept` was 0/s in every run even with yield-streak=0. The
+             * guard's own reset condition was defeated by the very cost it exists to
+             * avoid. The window must exceed the yield cost for the guard to engage. */
+            ios_ywindow = madeira_cfg_int( "yield-window-us", 2000 );
+            if (ios_ywindow < 1000) ios_ywindow = 1000;
+            fprintf( stderr, "[sync-census] ml1124 adaptive yield: sleep %lld us after %lld yields within %lld us%s\n",
+                     ios_ysleep, ios_ystreak, ios_ywindow, ios_ysleep ? "" : " (DISABLED)" );
         }
-        if (now - ios_last_yield_ns < 2000000ull) ios_yield_streak++; else ios_yield_streak = 0;
+        if (now - ios_last_yield_ns < (unsigned long long)ios_ywindow * 1000ull) ios_yield_streak++;
+        else { if (ios_yield_streak) __sync_fetch_and_add( &ios_xp_yield_window_reset, 1 ); ios_yield_streak = 0; }
+        if (ios_yield_streak > (unsigned)__atomic_load_n( &ios_xp_yield_streak_max, __ATOMIC_RELAXED ))
+            __atomic_store_n( &ios_xp_yield_streak_max, (long long)ios_yield_streak, __ATOMIC_RELAXED );
         ios_last_yield_ns = now;
         __sync_fetch_and_add( &ios_xp_yield, 1 );   /* ml1131 */
         if (ios_ysleep && ios_yield_streak > ios_ystreak)

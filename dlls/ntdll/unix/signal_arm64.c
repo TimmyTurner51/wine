@@ -1299,14 +1299,6 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         save_context( &context, ucontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         wait_suspend( &context );
-        restore_context( &context, ucontext );
-    }
-}
-
-
-/**********************************************************************
- *		usr2_handler
- *
  * Handler for SIGUSR2, used to set a thread context.
  */
 static void usr2_handler( int signal, siginfo_t *siginfo, void *sigcontext )

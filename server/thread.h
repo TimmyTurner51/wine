@@ -128,6 +128,18 @@ struct thread
      * applies a SetThreadContext only while both are unchanged. */
     unsigned long long     ios_ctx_frame;
     unsigned int           ios_ctx_seq;
+    /* ml2310: the client thread's Mach control port, cached so send_thread_signal()
+     * need not re-derive it. mach.c's send_thread_signal() is the wineserver's
+     * APC/wake path, and it used to do four Mach operations per wake, two of them
+     * IPC (mach_port_extract_right to get the thread's send right, then
+     * mach_port_deallocate to drop it). A [cpu-split] ml2300 census attributed
+     * 19.1 % of all running native samples to the __pthread_kill half alone and
+     * cannot see the extract that precedes it.
+     *
+     * 0 is MACH_PORT_NULL, i.e. "not yet looked up". Appended at the END for the
+     * ml730c reason above: libwineserver.a carries 27 prebuilt objects that read
+     * this struct at frozen offsets. */
+    unsigned int           ios_send_port;
 #endif
 };
 
